@@ -65,6 +65,12 @@ def main() -> int:
                 "crates/obox-napi/Cargo.toml", "crates/obox-napi/build.rs", "crates/obox-napi/src/lib.rs"]:
         check((REPO_ROOT / "obox-rust" / rel).is_file(), f"obox-rust/{rel} exists")
 
+    # Verify direct-installable obox-electron npm package & zero patch scripts
+    check(not (REPO_ROOT / "obox-scripts" / "patch_electron.py").exists(), "No legacy patch_electron.py script")
+    npm_pkg = json.loads((REPO_ROOT / "npm" / "package.json").read_text(encoding="utf-8"))
+    check(npm_pkg.get("name") == "obox-electron", "npm/package.json name == obox-electron")
+    check((REPO_ROOT / "npm" / "install.js").is_file() and (REPO_ROOT / "npm" / "cli.js").is_file(), "npm/install.js & cli.js present")
+
     # Compile-check all Python scripts
     for py in sorted((REPO_ROOT / "obox-scripts").glob("*.py")):
         py_compile.compile(str(py), doraise=True)

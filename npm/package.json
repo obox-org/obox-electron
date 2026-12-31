@@ -1,26 +1,38 @@
 {
+  "name": "obox-electron",
+  "version": "1.0.0",
+  "description": "Direct-source optimized Electron (v45.8.3) with Rust + AVX2/SSE2/NEON 4x-Unrolled Inline ASM",
   "main": "index.js",
-  "types": "electron.d.ts",
+  "types": "index.d.ts",
   "bin": {
     "electron": "cli.js",
+    "obox-electron": "cli.js",
     "install-electron": "install.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
   },
   "files": [
     "LICENSE",
     "README.md",
-    "abi_version",
     "checksums.json",
     "cli.js",
-    "electron.d.ts",
+    "index.d.ts",
     "index.js",
     "install.js"
   ],
-  "dependencies": {
-    "@electron-internal/extract-zip": "^1.0.1",
-    "@electron/get": "^5.0.0",
-    "@types/node": "^24.9.0"
+  "oboxElectron": {
+    "version": "1.0.0",
+    "releaseTag": "v1.0.0",
+    "electronVersion": "45.8.3",
+    "mirror": "https://github.com/obox-org/obox-electron/releases/download/"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/obox-org/obox-electron.git"
+  },
+  "license": "MIT",
   "engines": {
-    "node": ">= 22.12.0"
+    "node": ">= 18.0.0"
   }
 }

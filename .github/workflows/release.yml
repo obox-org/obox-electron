@@ -190,8 +190,14 @@ jobs:
           path: release-dist
           merge-multiple: true
 
-      - name: Generate unified SHASUMS256.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate unified SHASUMS256.txt & pack installable obox-electron npm tarball
         run: |
+          python3 obox-scripts/merge_shasums.py --dir release-dist
+          python3 obox-scripts/pack_npm_package.py --release-dir release-dist --tag "${{ needs.preflight.outputs.release_tag }}"
           python3 obox-scripts/merge_shasums.py --dir release-dist
           ls -lh release-dist/
           cat release-dist/SHASUMS256.txt
@@ -207,4 +213,5 @@ jobs:
           files: |
             release-dist/electron-v*.zip
             release-dist/obox_electron_fast.*.node
+            release-dist/obox-electron-*.tgz
             release-dist/SHASUMS256.txt

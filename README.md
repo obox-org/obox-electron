@@ -28,13 +28,19 @@ No external patch packages — this repository **is** the Electron source tree w
    - Cargo features: `--features simd,inline-asm` (default) or `--no-default-features` (universal 64-bit SWAR scalar fallback).
    - Runtime env switches: `OBOX_RUST_ACCEL=0|1`, `OBOX_SIMD_MODE=auto|avx2|sse42|sse2|neon|scalar`, `OBOX_ASM_ACCEL=0|1`.
 
-## Using Prebuilt `obox-electron` `v1.0.0`
+## Direct Drop-In Usage (`package.json` — Zero Patches)
 
-```bash
-export ELECTRON_MIRROR="https://github.com/obox-org/obox-electron/releases/download/"
-export ELECTRON_CUSTOM_DIR="v1.0.0"
-npm install electron@45.8.3
+Reference `obox-electron` `v1.0.0` directly in `package.json` (no patch scripts or manual mirror env vars required):
+
+```json
+{
+  "devDependencies": {
+    "electron": "https://github.com/obox-org/obox-electron/releases/download/v1.0.0/obox-electron-1.0.0.tgz"
+  }
+}
 ```
+
+Then run `npm install` — `obox-electron` automatically downloads and SHA-256 verifies the matching prebuilt binary for your OS/CPU (`win32`/`darwin`/`linux` × `x64`/`arm64`) directly from `obox-org/obox-electron` `v1.0.0`.
 
 Or in `electron-builder.yml`:
 

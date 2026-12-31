@@ -28,7 +28,7 @@ def main() -> int:
             continue
         if p.name.startswith("SHASUMS256"):
             continue
-        if p.suffix in {".zip", ".node"}:
+        if p.suffix in {".zip", ".node", ".tgz"}:
             entries[p.name] = sha256_file(p)
 
     # Remove per-platform shard checksums so release stays clean

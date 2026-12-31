@@ -1,31 +1,27 @@
-const { spawnSync } = require('child_process');
-const fs = require('fs');
-const path = require('path');
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const pathFile = path.join(__dirname, 'path.txt');
 
-function downloadElectron() {
-  console.log('Downloading Electron binary...');
+function downloadOboxElectron() {
+  console.log('[obox-electron] Downloading prebuilt obox-electron binary...');
   const result = spawnSync(process.execPath, [path.join(__dirname, 'install.js')], {
-    stdio: 'inherit'
+    stdio: 'inherit',
   });
   if (result.status !== 0) {
     throw new Error(
-      'Electron failed to install correctly. Please delete `node_modules/electron` and run "npx install-electron --no" manually.'
+      'obox-electron failed to install correctly. Please reinstall or run "npx install-electron".'
     );
   }
 }
 
-/**
- * Fetches the path to the Electron executable to use in development mode.
- * If the executable is missing, attempt to download it first.
- *
- * @returns the path to the Electron executable to run
- */
 function getElectronPath() {
-  let executablePath;
+  let executablePath = '';
   if (fs.existsSync(pathFile)) {
-    executablePath = fs.readFileSync(pathFile, 'utf-8');
+    executablePath = fs.readFileSync(pathFile, 'utf-8').trim();
   }
   if (process.env.ELECTRON_OVERRIDE_DIST_PATH) {
     return path.join(process.env.ELECTRON_OVERRIDE_DIST_PATH, executablePath || 'electron');
@@ -33,20 +29,13 @@ function getElectronPath() {
   if (executablePath) {
     const fullPath = path.join(__dirname, 'dist', executablePath);
     if (!fs.existsSync(fullPath)) {
-      downloadElectron();
+      downloadOboxElectron();
     }
     return fullPath;
-  } else {
-    try {
-      downloadElectron();
-    } catch {
-      throw new Error(
-        'Electron failed to install correctly. Please delete `node_modules/electron` and run "npx install-electron --no" manually.'
-      );
-    }
-    executablePath = fs.readFileSync(pathFile, 'utf-8');
-    return path.join(__dirname, 'dist', executablePath);
   }
+  downloadOboxElectron();
+  executablePath = fs.readFileSync(pathFile, 'utf-8').trim();
+  return path.join(__dirname, 'dist', executablePath);
 }
 
 module.exports = getElectronPath();
