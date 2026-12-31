@@ -79,7 +79,8 @@ function isInstalled() {
     const markerPath = path.join(distDir, 'obox-electron.json');
     if (fs.existsSync(markerPath)) {
       const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-      if (marker.oboxElectronVersion !== pkg.version && marker.version !== pkg.version) {
+      const expectedOboxVer = meta.version || '1.0.0';
+      if (marker.oboxElectronVersion !== expectedOboxVer && marker.version !== expectedOboxVer) {
         return false;
       }
     } else if (fs.existsSync(path.join(distDir, 'version'))) {

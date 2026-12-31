@@ -1,6 +1,6 @@
 {
   "name": "obox-electron",
-  "version": "1.0.0",
+  "version": "45.8.3",
   "description": "Direct-source optimized Electron (v45.8.3) with Rust + AVX2/SSE2/NEON 4x-Unrolled Inline ASM",
   "main": "index.js",
   "types": "index.d.ts",

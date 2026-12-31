@@ -53,7 +53,9 @@ def main() -> int:
 
         pkg_json_path = stage / "package.json"
         pkg = json.loads(pkg_json_path.read_text(encoding="utf-8"))
-        pkg["version"] = version
+        # Expose base Electron semver ("45.8.3") in package.json version so electron-vite,
+        # electron-builder, and node-abi natively enable Electron 45 (ESM + Node 22/24) support.
+        pkg["version"] = cfg["electronVersion"]
         pkg.setdefault("oboxElectron", {})["version"] = version
         pkg["oboxElectron"]["releaseTag"] = release_tag
         pkg["oboxElectron"]["electronVersion"] = cfg["electronVersion"]
@@ -70,7 +72,10 @@ def main() -> int:
             check=True,
         )
 
+    packed = release_dir / f"obox-electron-{cfg['electronVersion']}.tgz"
     tgz = release_dir / f"obox-electron-{version}.tgz"
+    if packed.is_file() and packed != tgz:
+        packed.replace(tgz)
     if not tgz.is_file():
         raise SystemExit(f"[pack_npm_package] Expected {tgz} not created!")
     print(f"[pack_npm_package] Created {tgz} ({tgz.stat().st_size} bytes, {len(checksums)} checksums)")
