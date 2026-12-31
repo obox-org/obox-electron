@@ -41,6 +41,9 @@ int32_t obox_rust_scan_asar_lexical(const uint8_t* data,
 // Cross-platform OS working-set & allocator memory trimmer.
 uint32_t obox_rust_trim_process_memory(const uint32_t* pids, size_t count);
 
+// Promotes calling thread to Apple Silicon P-Core QoS on macOS (no-op elsewhere).
+bool obox_rust_macos_promote_pcore_qos(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

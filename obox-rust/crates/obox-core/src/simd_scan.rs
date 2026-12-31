@@ -496,6 +496,7 @@ pub unsafe fn find_byte_neon_asm(haystack: &[u8], needle: u8) -> Option<usize> {
     core::arch::asm!(
         "dup v0.16b, {needle:w}",
         "2:",
+        "prfm pldl1keep, [{cur}, #256]",
         "ldp q1, q2, [{cur}]",
         "ldp q3, q4, [{cur}, #32]",
         "cmeq v1.16b, v1.16b, v0.16b",
@@ -533,6 +534,118 @@ pub unsafe fn find_byte_neon_asm(haystack: &[u8], needle: u8) -> Option<usize> {
         return find_byte_neon(&haystack[limit..], needle).map(|off| limit + off);
     }
     None
+}
+
+/// 2x-unrolled AArch64 NEON inline assembly dual-needle scanner (32 bytes/iter)
+/// accelerating JSON string `"` / `\` and delimiter scanning on ARM64 & Apple Silicon.
+#[cfg(all(feature = "inline-asm", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+pub unsafe fn find_any2_neon_asm(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    let len = haystack.len();
+    let limit = len & !31usize;
+    if unlikely(limit == 0) {
+        return find_any2_neon(haystack, a, b);
+    }
+
+    let ptr = haystack.as_ptr();
+    let mut cur = ptr;
+    let end_ptr = ptr.add(limit);
+    let mut found: u32 = 0;
+    let a_u32 = a as u32;
+    let b_u32 = b as u32;
+
+    core::arch::asm!(
+        "dup v0.16b, {a:w}",
+        "dup v1.16b, {b:w}",
+        "2:",
+        "prfm pldl1keep, [{cur}, #192]",
+        "ldp q2, q3, [{cur}]",
+        "cmeq v4.16b, v2.16b, v0.16b",
+        "cmeq v5.16b, v2.16b, v1.16b",
+        "cmeq v6.16b, v3.16b, v0.16b",
+        "cmeq v7.16b, v3.16b, v1.16b",
+        "orr v4.16b, v4.16b, v5.16b",
+        "orr v6.16b, v6.16b, v7.16b",
+        "orr v4.16b, v4.16b, v6.16b",
+        "umaxv b5, v4.16b",
+        "umov {found:w}, v5.b[0]",
+        "cbnz {found:w}, 3f",
+        "add {cur}, {cur}, #32",
+        "cmp {cur}, {end_ptr}",
+        "b.lo 2b",
+        "3:",
+        cur = inout(reg) cur,
+        end_ptr = in(reg) end_ptr,
+        a = in(reg) a_u32,
+        b = in(reg) b_u32,
+        found = inout(reg) found,
+        out("v0") _,
+        out("v1") _,
+        out("v2") _,
+        out("v3") _,
+        out("v4") _,
+        out("v5") _,
+        out("v6") _,
+        out("v7") _,
+        options(readonly, nostack)
+    );
+
+    let idx = cur.offset_from(ptr) as usize;
+    if likely(found != 0) {
+        return find_any2_neon(&haystack[idx..idx + 32], a, b).map(|off| idx + off);
+    }
+    if limit < len {
+        return find_any2_neon(&haystack[limit..], a, b).map(|off| limit + off);
+    }
+    None
+}
+
+/// 4x-unrolled AArch64 NEON inline assembly ASCII validator (64 bytes/iter).
+/// OR-reduces 64 bytes per iteration and checks bit 7 once with `umaxv` + `tst #0x80`.
+#[cfg(all(feature = "inline-asm", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+pub unsafe fn is_ascii_neon_asm(haystack: &[u8]) -> bool {
+    let len = haystack.len();
+    let limit = len & !63usize;
+    if unlikely(limit == 0) {
+        return is_ascii_neon(haystack);
+    }
+
+    let ptr = haystack.as_ptr();
+    let mut cur = ptr;
+    let end_ptr = ptr.add(limit);
+    let mut max_byte: u32 = 0;
+
+    core::arch::asm!(
+        "2:",
+        "prfm pldl1keep, [{cur}, #256]",
+        "ldp q0, q1, [{cur}]",
+        "ldp q2, q3, [{cur}, #32]",
+        "orr v0.16b, v0.16b, v1.16b",
+        "orr v2.16b, v2.16b, v3.16b",
+        "orr v0.16b, v0.16b, v2.16b",
+        "umaxv b4, v0.16b",
+        "umov {max_byte:w}, v4.b[0]",
+        "tbnz {max_byte:w}, #7, 3f",
+        "add {cur}, {cur}, #64",
+        "cmp {cur}, {end_ptr}",
+        "b.lo 2b",
+        "3:",
+        cur = inout(reg) cur,
+        end_ptr = in(reg) end_ptr,
+        max_byte = inout(reg) max_byte,
+        out("v0") _,
+        out("v1") _,
+        out("v2") _,
+        out("v3") _,
+        out("v4") _,
+        options(readonly, nostack)
+    );
+
+    if unlikely((max_byte & 0x80) != 0) {
+        return false;
+    }
+    is_ascii_neon(&haystack[limit..])
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -716,9 +829,16 @@ pub fn find_any2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
         _ => {}
     }
 
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     if matches!(level, SimdLevel::Neon) {
-        return unsafe { find_any2_neon(haystack, a, b) };
+        #[cfg(feature = "inline-asm")]
+        if is_asm_enabled() && len >= 32 {
+            return unsafe { find_any2_neon_asm(haystack, a, b) };
+        }
+        #[cfg(feature = "simd")]
+        {
+            return unsafe { find_any2_neon(haystack, a, b) };
+        }
     }
 
     let _ = level;
@@ -765,9 +885,16 @@ pub fn is_valid_ascii(haystack: &[u8]) -> bool {
         }
         _ => {}
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     if matches!(level, SimdLevel::Neon) {
-        return unsafe { is_ascii_neon(haystack) };
+        #[cfg(feature = "inline-asm")]
+        if is_asm_enabled() && haystack.len() >= 64 {
+            return unsafe { is_ascii_neon_asm(haystack) };
+        }
+        #[cfg(feature = "simd")]
+        {
+            return unsafe { is_ascii_neon(haystack) };
+        }
     }
     let _ = level;
     haystack.iter().all(|&b| b < 0x80)

@@ -129,3 +129,9 @@ pub unsafe extern "C" fn obox_rust_trim_process_memory(
     }
     mem_trim::trim_process_memory(slice::from_raw_parts(pids, count))
 }
+
+/// Promotes calling thread to Apple Silicon P-Core interactive QoS on macOS (no-op elsewhere).
+#[no_mangle]
+pub extern "C" fn obox_rust_macos_promote_pcore_qos() -> bool {
+    crate::macos_opt::set_qos_user_interactive()
+}

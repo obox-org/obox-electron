@@ -352,6 +352,16 @@ void ElectronMainDelegate::PreSandboxStartup() {
 #if BUILDFLAG(IS_MAC)
     // Enable AVFoundation.
     command_line->AppendSwitch("enable-avfoundation");
+    // obox-electron v1.0.0 macOS extreme optimization:
+    // Force Metal ANGLE backend for unified-memory zero-copy IOSurface + Skia Graphite.
+    if (!command_line->HasSwitch("use-angle") &&
+        !command_line->HasSwitch("disable-gpu")) {
+      command_line->AppendSwitchASCII("use-angle", "metal");
+    }
+    if (!command_line->HasSwitch("enable-metal") &&
+        !command_line->HasSwitch("disable-gpu")) {
+      command_line->AppendSwitch("enable-metal");
+    }
 #endif
 
 #if BUILDFLAG(IS_OZONE)

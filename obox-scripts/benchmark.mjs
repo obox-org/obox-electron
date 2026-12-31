@@ -85,6 +85,7 @@ const report = {
     addonPath: path.basename(addonPath),
   },
   cpuCapabilities: cpu,
+  macOsHardwareProfile: typeof addon.getMacosHardwareProfile === 'function' ? addon.getMacosHardwareProfile() : null,
   benchmarks: {},
 };
 
@@ -209,12 +210,7 @@ report.benchmarks.electronParseFeatures = {
 // 5. Electron `lib/node/asar-fs-wrapper.ts`: Upstream RegExp vs obox pre-check + Rust Batch SIMD
 const asarRe = /\.asar/i;
 const nonAsarLong = '/home/developer/workspace/projects/obox-desktop/node_modules/@scope/very-long-package-name/dist/esm/components/panels/settings/permissions/PermissionMatrixPanel.js';
-const oboxHasAsar = (p) => {
-  if (p.length < 5) return false;
-  if (p.indexOf('.asar') !== -1) return true;
-  if (p.indexOf('.') === -1) return false;
-  return p.indexOf('.ASAR') !== -1 || asarRe.test(p);
-};
+const oboxHasAsar = (p) => p.length >= 5 && asarRe.test(p);
 const asarUpstreamSingle = bench(300000, () => asarRe.test(nonAsarLong));
 const asarOboxSingle = bench(300000, () => oboxHasAsar(nonAsarLong));
 
@@ -262,6 +258,20 @@ fs.rmSync(tmpExt, { recursive: true, force: true });
 report.benchmarks.extensionsDirSignature60 = {
   nodeFs: dirJs,
   rustFs: { ...dirRust, speedupVsJs: Number((dirJs.ms / dirRust.ms).toFixed(2)) },
+};
+
+
+// 6b. 64KB ASCII validation (JS byte loop vs Rust AVX2 / NEON 64B Inline ASM)
+const asciiBuf64k = Buffer.alloc(64 * 1024, 65);
+const asciiJs = bench(500, () => {
+  for (let i = 0; i < asciiBuf64k.length; i++) if (asciiBuf64k[i] >= 0x80) return false;
+  return true;
+});
+const asciiRust = bench(500, () => addon.isValidAsciiBuffer(asciiBuf64k));
+report.benchmarks.asciiValidate64k = {
+  payloadBytes: asciiBuf64k.length,
+  jsByteLoop: asciiJs,
+  rustSimdAsm: { ...asciiRust, speedupVsJs: Number((asciiJs.ms / asciiRust.ms).toFixed(2)) },
 };
 
 // 7. Memory Allocation & OS RSS Footprint Comparison (JS Parse+Stringify vs Rust Zero-Copy Buffer + trimProcessMemory)

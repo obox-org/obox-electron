@@ -6,6 +6,7 @@ pub mod cpu;
 pub mod electron_js_replace;
 pub mod ffi_c;
 pub mod html_fast;
+pub mod macos_opt;
 pub mod mem_trim;
 pub mod simd_scan;
 pub mod static_guard;
@@ -61,6 +62,12 @@ mod tests {
                         assert_eq!(simd_scan::find_byte(slice, b'.'), None);
                         assert_eq!(simd_scan::find_any2(slice, b',', b'='), None);
                         assert_eq!(simd_scan::find_any4(slice, b'{', b'}', b'"', b':'), None);
+                        assert!(simd_scan::is_valid_ascii(slice));
+                        if len > 0 {
+                            slice[len - 1] = 0x80;
+                            assert!(!simd_scan::is_valid_ascii(slice));
+                            slice[len - 1] = b'x';
+                        }
 
                         if len > 0 {
                             for pos in [0, len / 2, len - 1] {

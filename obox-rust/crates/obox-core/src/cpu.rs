@@ -78,7 +78,8 @@ pub struct HardwareCapabilities {
 }
 
 /// Cache-line aligned dispatch state so hot atomic loads never false-share.
-#[repr(align(64))]
+#[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), repr(align(128)))]
+#[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), repr(align(64)))]
 struct DispatchState {
     active_level: AtomicU8,
     asm_enabled: AtomicBool,

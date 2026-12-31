@@ -1,8 +1,8 @@
 //! obox-electron-fast v1.0.0 — N-API wrapper over `obox-core`.
 
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{Buffer, Int32Array};
 use napi_derive::napi;
-use obox_core::{cpu, electron_js_replace, html_fast, mem_trim, simd_scan, static_guard};
+use obox_core::{cpu, electron_js_replace, html_fast, macos_opt, mem_trim, simd_scan, static_guard};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -90,9 +90,39 @@ pub fn find_asar_prefix_offset_buf(path_buf: Buffer, is_windows: Option<bool>) -
 }
 
 #[napi]
-pub fn find_asar_offsets_batch(joined_buf: Buffer, is_windows: Option<bool>) -> Vec<i32> {
+pub fn find_asar_offsets_batch(joined_buf: Buffer, is_windows: Option<bool>) -> Int32Array {
     let win = is_windows.unwrap_or(cfg!(target_os = "windows"));
-    electron_js_replace::find_asar_offsets_batch_bytes(&joined_buf, win)
+    Int32Array::new(electron_js_replace::find_asar_offsets_batch_bytes(&joined_buf, win))
+}
+
+#[napi(object)]
+pub struct MacOsHardwareProfileInfo {
+    pub is_macos: bool,
+    pub is_apple_silicon: bool,
+    pub cache_line_bytes: u32,
+    pub page_size_bytes: u32,
+    pub p_core_count: u32,
+    pub e_core_count: u32,
+    pub recommended_raster_threads: u32,
+}
+
+#[napi]
+pub fn get_macos_hardware_profile() -> MacOsHardwareProfileInfo {
+    let p = macos_opt::hardware_profile();
+    MacOsHardwareProfileInfo {
+        is_macos: p.is_macos,
+        is_apple_silicon: p.is_apple_silicon,
+        cache_line_bytes: p.cache_line_bytes,
+        page_size_bytes: p.page_size_bytes,
+        p_core_count: p.p_core_count,
+        e_core_count: p.e_core_count,
+        recommended_raster_threads: p.recommended_raster_threads,
+    }
+}
+
+#[napi]
+pub fn promote_pcore_qos() -> bool {
+    macos_opt::set_qos_user_interactive()
 }
 
 #[napi]

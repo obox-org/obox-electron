@@ -52,3 +52,10 @@ use_official_google_api_keys = false
 google_api_key = ""
 google_default_client_id = ""
 google_default_client_secret = ""
+
+# --- macOS Apple Silicon Extreme Optimizations (Metal + UMA + Fast dyld) ---
+if (is_mac) {
+  skia_use_metal = true
+  enable_dsyms = false
+  strip_absolute_paths_from_debug_symbols = true
+}
