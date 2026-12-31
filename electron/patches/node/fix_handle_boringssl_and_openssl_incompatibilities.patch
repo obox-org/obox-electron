@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shelley Vohr <shelley.vohr@gmail.com>
+Date: Wed, 12 Feb 2020 15:08:04 -0800
+Subject: fix: handle BoringSSL and OpenSSL incompatibilities
+
+This patch corrects for incompatibilities between OpenSSL, which Node.js
+uses, and BoringSSL, which Electron uses via Chromium.
+
+BoringSSL's sk_*_num() and EVP_MD_size() return size_t where OpenSSL
+returns int, so code that hard codes int for these values does not build
+cleanly against BoringSSL.
+
+This is a backport of https://github.com/nodejs/node/pull/66752, which
+switches those call sites to ncrypto's OPENSSL_SIZE_T (size_t under
+BoringSSL, int under OpenSSL). The hunks are kept identical to upstream,
+so this patch can be removed once Electron updates to a Node.js version
+that includes that change.
+
+Chromium's BoringSSL also lacks X509_CRL_dup_ref(), which upstream
+BoringSSL added and which SecureContext::AddVerifyCRLs() (introduced by
+nodejs/node 839634a5cf0, "tls: apply crl of a certificate-less context")
+passes to sk_X509_CRL_deep_copy(). A file-local DupCRLRef() helper in
+crypto_context.cc stands in for it and can be removed once Chromium's
+BoringSSL provides X509_CRL_dup_ref().
+
+diff --git a/src/crypto/crypto_common.cc b/src/crypto/crypto_common.cc
+index 57718363d05d15a2725498048a74b94308a9616a..759353f08f035f3a805f01cecfad3e2aee6d21f7 100644
+--- a/src/crypto/crypto_common.cc
++++ b/src/crypto/crypto_common.cc
+@@ -93,7 +93,7 @@ StackOfX509 CloneSSLCerts(X509Pointer&& cert,
+   if (!peer_certs) return StackOfX509();
+   if (cert && !sk_X509_push(peer_certs.get(), cert.release()))
+     return StackOfX509();
+-  for (int i = 0; i < sk_X509_num(ssl_certs); i++) {
++  for (OPENSSL_SIZE_T i = 0; i < sk_X509_num(ssl_certs); i++) {
+     X509Pointer cert(X509_dup(sk_X509_value(ssl_certs, i)));
+     if (!cert || !sk_X509_push(peer_certs.get(), cert.get()))
+       return StackOfX509();
+@@ -109,7 +109,7 @@ MaybeLocal<Object> AddIssuerChainToObject(X509Pointer* cert,
+                                           Environment* const env) {
+   cert->reset(sk_X509_delete(peer_certs.get(), 0));
+   for (;;) {
+-    int i;
++    OPENSSL_SIZE_T i;
+     for (i = 0; i < sk_X509_num(peer_certs.get()); i++) {
+       X509View ca(sk_X509_value(peer_certs.get(), i));
+       if (!cert->view().isIssuedBy(ca)) continue;
+diff --git a/src/crypto/crypto_context.cc b/src/crypto/crypto_context.cc
+index 9243af82e2fde8afbf2de64fcc2a73ca3b64a426..f10b57b01f06e55b9dda884656cc5245ff968d13 100644
+--- a/src/crypto/crypto_context.cc
++++ b/src/crypto/crypto_context.cc
+@@ -190,7 +190,7 @@ int SSL_CTX_use_certificate_chain(SSL_CTX* ctx,
+     // the CA certificates.
+     SSL_CTX_clear_extra_chain_certs(ctx);
+ 
+-    for (int i = 0; i < sk_X509_num(extra_certs); i++) {
++    for (OPENSSL_SIZE_T i = 0; i < sk_X509_num(extra_certs); i++) {
+       X509* ca = sk_X509_value(extra_certs, i);
+ 
+       // NOTE: Increments reference count on `ca`
+@@ -2239,11 +2239,19 @@ X509_STORE* SecureContext::GetCertStoreOwnedByThisSecureContext() {
+ }
+ 
+ #ifdef OPENSSL_IS_BORINGSSL
++namespace {
++// Chromium's BoringSSL does not yet provide X509_CRL_dup_ref. Remove this
++// helper once it does.
++X509_CRL* DupCRLRef(const X509_CRL* crl) {
++  return bssl::UpRef(const_cast<X509_CRL*>(crl)).release();
++}
++}  // namespace
++
+ bool SecureContext::AddVerifyCRLs(SSL* ssl) const {
+   auto* previous = GetVerifyCRLs(ssl);
+   CRLStack crls(
+       previous != nullptr
+-          ? sk_X509_CRL_deep_copy(previous, X509_CRL_dup_ref, X509_CRL_free)
++          ? sk_X509_CRL_deep_copy(previous, DupCRLRef, X509_CRL_free)
+           : sk_X509_CRL_new_null());
+   if (!crls) return false;
+   for (X509_CRL* crl : own_crls_.get()) {
+@@ -2863,7 +2871,7 @@ void SecureContext::LoadPKCS12(const FunctionCallbackInfo<Value>& args) {
+   }
+ 
+   // Add CA certs too
+-  for (int i = 0; i < sk_X509_num(extra_certs.get()); i++) {
++  for (OPENSSL_SIZE_T i = 0; i < sk_X509_num(extra_certs.get()); i++) {
+     X509* ca = sk_X509_value(extra_certs.get(), i);
+ 
+     X509_STORE_add_cert(sc->GetCertStoreOwnedByThisSecureContext(), ca);
+diff --git a/src/crypto/crypto_hash.cc b/src/crypto/crypto_hash.cc
+index 65735042ec4debed2175aeedcd072878a66931db..666af5bfb27afbf6181eacbdc5f4c3e2c00c046c 100644
+--- a/src/crypto/crypto_hash.cc
++++ b/src/crypto/crypto_hash.cc
+@@ -374,7 +374,7 @@ void OneShotDigestWithMD(Environment* env,
+   enum encoding output_enc = ParseEncoding(isolate, args[4], args[5], HEX);
+ 
+   bool is_xof = (EVP_MD_flags(md) & EVP_MD_FLAG_XOF) != 0;
+-  int output_length = EVP_MD_size(md);
++  OPENSSL_SIZE_T output_length = EVP_MD_size(md);
+ 
+   // This is to cause hash() to fail when an incorrect
+   // outputLength option was passed for a non-XOF hash function.
+diff --git a/src/crypto/crypto_x509.cc b/src/crypto/crypto_x509.cc
+index 8e6d934d22077b5f4efc21366fbfcc09fca95ee9..912e07c911c86e23a35e395d720376b3d269bca0 100644
+--- a/src/crypto/crypto_x509.cc
++++ b/src/crypto/crypto_x509.cc
+@@ -1041,7 +1041,8 @@ MaybeLocal<Object> X509Certificate::NewWithIssuers(
+   }
+ 
+   Local<Object> issuer;
+-  if (issuer_chain != nullptr && start < sk_X509_num(issuer_chain)) {
++  if (issuer_chain != nullptr &&
++      static_cast<OPENSSL_SIZE_T>(start) < sk_X509_num(issuer_chain)) {
+     X509Pointer issuer_cert =
+         X509View(sk_X509_value(issuer_chain, start)).clone();
+     if (!issuer_cert) [[unlikely]] {

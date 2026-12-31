@@ -1,4 +1,4 @@
-name: Verify Electron Patches & Rust Fast-Path Core
+name: CI — Verify Electron Patches & Build Rust Fast-Path
 
 on:
   push:
@@ -6,44 +6,114 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: obox-electron-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify-patches:
-    name: Verify Upstream Patches & Python Scripts
+    name: Verify Upstream Patches, GN & Python Scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run repository & upstream patch verification
+
+      - name: Verify all patches against upstream Electron & validate scripts
         run: python3 scripts/verify_repo.py
 
   build-rust-core:
-    name: Build & Test Rust Fast-Path (${{ matrix.os_label }})
+    name: Build & Test Rust Core (${{ matrix.os_label }})
+    needs: verify-patches
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os_label: Linux x64
+            platform: linux
+            arch: x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            lib_name: libobox_electron_fast.so
+            node_name: obox-electron-fast.linux-x64-gnu.node
+            run_tests: true
+
+          - os_label: Linux arm64
+            platform: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            lib_name: libobox_electron_fast.so
+            node_name: obox-electron-fast.linux-arm64-gnu.node
+            run_tests: true
+
           - os_label: Windows x64
+            platform: win32
+            arch: x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
+            lib_name: obox_electron_fast.dll
+            node_name: obox-electron-fast.win32-x64-msvc.node
+            run_tests: true
+
+          - os_label: Windows arm64
+            platform: win32
+            arch: arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            lib_name: obox_electron_fast.dll
+            node_name: obox-electron-fast.win32-arm64-msvc.node
+            run_tests: false
+
           - os_label: macOS arm64
+            platform: darwin
+            arch: arm64
             runner: macos-15
             target: aarch64-apple-darwin
+            lib_name: libobox_electron_fast.dylib
+            node_name: obox-electron-fast.darwin-arm64.node
+            run_tests: true
+
+          - os_label: macOS x64
+            platform: darwin
+            arch: x64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            lib_name: libobox_electron_fast.dylib
+            node_name: obox-electron-fast.darwin-x64.node
+            run_tests: false
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Test & build obox-electron-fast
+
+      - name: Run Rust unit tests
+        if: matrix.run_tests == true
         working-directory: rust
+        run: cargo test --release
+
+      - name: Build obox-electron-fast (${{ matrix.target }})
+        working-directory: rust
+        shell: bash
         run: |
-          cargo test --release
           cargo build --release --target ${{ matrix.target }} -p obox-electron-fast
+          mkdir -p ../dist-rust
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib_name }}" "../dist-rust/${{ matrix.node_name }}"
+          ls -lh "../dist-rust/${{ matrix.node_name }}"
+
+      - name: Upload Rust N-API artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obox-electron-fast-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist-rust/*.node
+          retention-days: 14

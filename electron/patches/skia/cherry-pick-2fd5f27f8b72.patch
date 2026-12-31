@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robert Phillips <robertphillips@google.com>
+Date: Thu, 5 Nov 2026 11:27:03 -0500
+Subject: Skip Protected ImageShaderPackedYUYV* and BlurTransformSubsetClamp
+ tests
+
+These tests call readPixels so cannot be run in Protected mode.
+
+The ImageShaderPackedYUYV* suppression is a follow up to:
+   https://skia-review.git.corp.google.com/c/skia/+/1402257
+
+The BlurTransformSubsetClamp suppression is a follow up to:
+  https://skia-review.git.corp.google.com/c/skia/+/1415356
+
+Bug: chromium:537818862
+Bug: 577401909
+Change-Id: I135247dc6875633f5bb3b1d2d1c2638ddee47362
+Reviewed-on: https://skia-review.googlesource.com/c/skia/+/1418097
+Reviewed-by: Michael Ludwig <michaelludwig@google.com>
+Reviewed-by: Thomas Smith <thomsmit@google.com>
+Commit-Queue: Robert Phillips <robertphillips@google.com>
+
+Electron adaptation notes (45-x-y): The ImageShaderPackedYUYV* tests do not exist on 45-x-y (skia 1402257 is main-only) and the branch's M156 merge of 1415356 already guards ImageShader_LargeTranslationSubset, so tests/graphite/ImageShaderTest.cpp is unchanged; the FilterResultTest.cpp (BlurTransformSubsetClamp) guard applies as upstream.
+
+diff --git a/tests/FilterResultTest.cpp b/tests/FilterResultTest.cpp
+index bca5c69e9efca97e6fb20d9f0c21629d1c76e978..e19ca17054cfb0e8cb967a294afbe216d6346b13 100644
+--- a/tests/FilterResultTest.cpp
++++ b/tests/FilterResultTest.cpp
+@@ -2814,6 +2814,10 @@ DEF_TEST_SUITE(BlurTransformSubsetClamp,
+                r,
+                CtsEnforcement::kNever,
+                CtsEnforcement::kNever) {
++    if (r.supportsProtectedContent()) {
++        return;
++    }
++
+     sk_sp<SkColorSpace> colorSpace = SkColorSpace::MakeSRGB();
+ 
+     // Pre-populate the backend's scratch texture pool with red-filled surfaces matching the

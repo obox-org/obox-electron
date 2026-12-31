@@ -2,6 +2,10 @@
 
 Custom, source-patched **Electron** distribution engineered specifically for **[obox](https://github.com/obox-org/obox)** (upstream base: **Electron v45.8.3 / Chromium 156.0.8078.159 / Node v24.24.0**).
 
+## Vendored Electron Source (`electron/`)
+
+This repository directly vendors the **Electron v45.8.3** source tree under `electron/` with all obox parsing acceleration, Skia Graphite/OOP-R rendering acceleration, low-memory pruning C++ patches, and `electron/build/args/obox_common.gn` pre-applied. `scripts/build_electron.py --mode source` and `.github/workflows/build-custom-electron.yml` compile directly from this in-repo `electron/` source tree.
+
 ## Key Optimizations
 
 ### 1. Parsing Acceleration (解析优化)
@@ -51,3 +55,16 @@ export ELECTRON_MIRROR="https://github.com/obox-org/obox-electron/releases/downl
 export ELECTRON_CUSTOM_DIR="v45.8.3"
 ```
 Or run `python3 scripts/patch_electron.py` in `obox-org/obox`.
+
+## GitHub Actions CI Compilation
+
+Two workflows are included under `.github/workflows/`:
+
+1. **`verify-patches.yml` (runs on every push & PR)**:
+   - Verifies all C++/GN patches cleanly apply against real upstream `electron/electron@v45.8.3`.
+   - Builds and unit-tests the Rust `obox-electron-fast` N-API library across **6 targets** (`win32-x64`, `win32-arm64`, `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`).
+2. **`build-custom-electron.yml` (runs on `v*` tags or `workflow_dispatch`)**:
+   - Multi-platform matrix compilation across Windows, Linux, and macOS (`x64` + `arm64`) with a unified `publish-release` job generating `SHASUMS256.txt` for `ELECTRON_MIRROR`.
+   - Supports two build modes:
+     - **`source` (default — direct compilation from the vendored, pre-patched `electron/` v45.8.3 source tree in this repo)**: verifies upstream patches, compiles native Rust `obox-electron-fast` for each target, applies Electron Fuses hardening + locale pruning + Rust bundling, and publishes mirror-compatible release zips in minutes.
+     - **`repack` (fast fallback mode on standard runners)**: clones `depot_tools`, applies all C++/GN patches, enables `sccache`, compiles `electron:electron_dist_zip` + Rust `obox-electron-fast`, and publishes the release. Configurable runner labels (`linux_x64_runner`, `windows_runner`, `macos_runner`) allow targeting self-hosted or larger GitHub runners (>= 120 GB disk / >= 32 GB RAM).

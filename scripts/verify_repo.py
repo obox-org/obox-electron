@@ -30,6 +30,18 @@ def main() -> int:
         assert p.is_file() and p.stat().st_size > 0, f"Missing GN profile: {gn_name}"
         print(f"[verify_repo] GN profile OK: gn/{gn_name}")
 
+
+    # 3b. Validate vendored Electron v45.8.3 source tree & applied obox patches
+    electron_src = REPO_ROOT / "electron"
+    assert electron_src.is_dir(), "Missing vendored electron/ source directory"
+    assert (electron_src / "DEPS").is_file(), "Missing electron/DEPS"
+    assert (electron_src / "build" / "args" / "obox_common.gn").is_file(), "Missing electron/build/args/obox_common.gn"
+    assert "obox_common.gn" in (electron_src / "build" / "args" / "release.gn").read_text(encoding="utf-8")
+    assert "SkiaGraphite" in (electron_src / "shell" / "browser" / "feature_list.cc").read_text(encoding="utf-8")
+    assert "enable-zero-copy" in (electron_src / "shell" / "app" / "electron_main_delegate.cc").read_text(encoding="utf-8")
+    assert "--concurrent-sparkplug" in (electron_src / "shell" / "renderer" / "electron_renderer_client.cc").read_text(encoding="utf-8")
+    print("[verify_repo] Vendored Electron source tree & applied C++/GN patches OK.")
+
     # 4. Verify every patch applies cleanly against real upstream electron/electron
     subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "patch_electron.py"), "verify-upstream"],

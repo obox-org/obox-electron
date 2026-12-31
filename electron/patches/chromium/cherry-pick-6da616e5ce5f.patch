@@ -1,0 +1,1651 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yoshisto Yanagisawa <yyanagisawa@chromium.org>
+Date: Sun, 18 Oct 2026 19:27:13 -0700
+Subject: [Workers] Plumb SanitizeScriptErrors state through worker error
+ reporting
+
+Previously, ExecutionContext::DispatchErrorEvent() passed the
+SanitizeScriptErrors parameter to DispatchErrorEventInternal() for local
+event dispatch, but did not forward it to ExceptionThrown() or retain it
+for exceptions queued in pending_exceptions_.
+
+This change threads SanitizeScriptErrors through
+ExecutionContext::ExceptionThrown() and WorkerReportingProxy::ReportException()
+so that worker reporting proxies (DedicatedWorkerMessagingProxy,
+SharedWorkerReportingProxy, and ServiceWorkerGlobalScopeProxy) have
+direct access to the sanitization state when constructing and reporting
+error events across threads.
+
+Additionally:
+- Store SanitizeScriptErrors alongside each ErrorEvent in
+  ExecutionContext::pending_exceptions_ to maintain state across nested
+  error event dispatches.
+- Guard the updated parent-side reporting behavior behind the
+  SanitizeWorkerErrorPropagation runtime enabled feature flag.
+
+TAG=agy
+CONV=374fa867-5861-40a0-be10-1c8d1a60722d
+
+Bug: 501901218
+Change-Id: I3ccce9b1ba81a058dde9843a267631b0fb0399f9
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/8424262
+Auto-Submit: Yoshisato Yanagisawa <yyanagisawa@chromium.org>
+Reviewed-by: Hiroki Nakagawa <nhiroki@chromium.org>
+Commit-Queue: Hiroki Nakagawa <nhiroki@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#1721579}
+
+Electron adaptation notes (45-x-y): execution_context.cc/.h conflicted with the branch's [M156] 'Avoid re-entry when draining pending error events' (is_draining_pending_exceptions_ guard, which this CL predates). Resolved to the same text as upstream main after both changes: pending_exceptions_ becomes HeapVector<std::pair<Member<ErrorEvent>, SanitizeScriptErrors>>, ExceptionThrown() receives the per-event SanitizeScriptErrors, and the branch's base::AutoReset draining guard, std::move() of the pending list and CHECK(pending_exceptions_.empty()) are kept. All other files applied cleanly.
+
+diff --git a/third_party/blink/renderer/core/events/error_event.cc b/third_party/blink/renderer/core/events/error_event.cc
+index 2bfe1f7a897a9dd5ef6224f5173fafa8b4d67aa1..8568477ab5d6e5d99857e679a68813421b844784 100644
+--- a/third_party/blink/renderer/core/events/error_event.cc
++++ b/third_party/blink/renderer/core/events/error_event.cc
+@@ -38,16 +38,14 @@
+ 
+ namespace blink {
+ 
+-ErrorEvent* ErrorEvent::CreateSanitizedError(ScriptState* script_state) {
++ErrorEvent* ErrorEvent::CreateSanitizedError(DOMWrapperWorld* world) {
+   // "6. If script's muted errors is true, then set message to "Script error.",
+   // urlString to the empty string, line and col to 0, and errorValue to null."
+   // https://html.spec.whatwg.org/C/#runtime-script-errors:muted-errors
+-  DCHECK(script_state);
+   return MakeGarbageCollected<ErrorEvent>(
+       "Script error.",
+       MakeGarbageCollected<SourceLocation>(String(), String(), 0, 0, nullptr),
+-      ScriptValue::CreateNull(script_state->GetIsolate()),
+-      &script_state->World());
++      ScriptValue(), world);
+ }
+ 
+ ErrorEvent::ErrorEvent(ScriptState* script_state)
+diff --git a/third_party/blink/renderer/core/events/error_event.h b/third_party/blink/renderer/core/events/error_event.h
+index f1f1a1758b3dc3c9beb18025258c953c47728380..4a71d2241b04ec3098d6b50bbceaa60c205754c8 100644
+--- a/third_party/blink/renderer/core/events/error_event.h
++++ b/third_party/blink/renderer/core/events/error_event.h
+@@ -72,7 +72,7 @@ class CORE_EXPORT ErrorEvent final : public Event {
+   }
+ 
+   // Creates an error for a script whose errors are muted.
+-  static ErrorEvent* CreateSanitizedError(ScriptState* script_state);
++  static ErrorEvent* CreateSanitizedError(DOMWrapperWorld* world = nullptr);
+ 
+   explicit ErrorEvent(ScriptState* script_state);
+   ErrorEvent(const String& message,
+diff --git a/third_party/blink/renderer/core/execution_context/execution_context.cc b/third_party/blink/renderer/core/execution_context/execution_context.cc
+index 3ba564e7ea4764b81adf04997920c3382aa505b2..59ed41c4e63f7c8c6c916b7ed789d6b14d4cebe4 100644
+--- a/third_party/blink/renderer/core/execution_context/execution_context.cc
++++ b/third_party/blink/renderer/core/execution_context/execution_context.cc
+@@ -292,20 +292,20 @@ void ExecutionContext::DispatchErrorEvent(
+     return;
+   }
+   if (in_dispatch_error_event_) {
+-    pending_exceptions_.push_back(error_event);
++    pending_exceptions_.emplace_back(error_event, sanitize_script_errors);
+     return;
+   }
+ 
+   // First report the original exception and only then all the nested ones.
+   if (!DispatchErrorEventInternal(error_event, sanitize_script_errors)) {
+     base::AutoReset auto_reset(&is_draining_pending_exceptions_, true);
+-    ExceptionThrown(error_event);
++    ExceptionThrown(error_event, sanitize_script_errors);
+   }
+ 
+   base::AutoReset auto_reset(&is_draining_pending_exceptions_, true);
+   auto pending_exceptions = std::move(pending_exceptions_);
+-  for (ErrorEvent* e : pending_exceptions) {
+-    ExceptionThrown(e);
++  for (const auto& [pending_event, pending_sanitize] : pending_exceptions) {
++    ExceptionThrown(pending_event, pending_sanitize);
+   }
+   // Assure handling pending exceptions doesn't add more pending exceptions.
+   CHECK(pending_exceptions_.empty());
+@@ -319,8 +319,7 @@ bool ExecutionContext::DispatchErrorEventInternal(
+     return false;
+ 
+   if (sanitize_script_errors == SanitizeScriptErrors::kSanitize) {
+-    error_event = ErrorEvent::CreateSanitizedError(
+-        ToScriptState(this, *error_event->World()));
++    error_event = ErrorEvent::CreateSanitizedError(error_event->World());
+   }
+ 
+   DCHECK(!in_dispatch_error_event_);
+diff --git a/third_party/blink/renderer/core/execution_context/execution_context.h b/third_party/blink/renderer/core/execution_context/execution_context.h
+index c924dbde7618873743aa0727a0a3189f737456c7..107b9edcda58306c8492020c7738cdaf1024a8c0 100644
+--- a/third_party/blink/renderer/core/execution_context/execution_context.h
++++ b/third_party/blink/renderer/core/execution_context/execution_context.h
+@@ -29,6 +29,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_EXECUTION_CONTEXT_EXECUTION_CONTEXT_H_
+ 
+ #include <memory>
++#include <utility>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/notreached.h"
+@@ -243,7 +244,7 @@ class CORE_EXPORT ExecutionContext : public Supplementable<ExecutionContext>,
+ 
+   void DispatchErrorEvent(ErrorEvent*, SanitizeScriptErrors);
+ 
+-  virtual void ExceptionThrown(ErrorEvent*) = 0;
++  virtual void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) = 0;
+ 
+   PublicURLManager& GetPublicURLManager();
+ 
+@@ -544,7 +545,8 @@ class CORE_EXPORT ExecutionContext : public Supplementable<ExecutionContext>,
+ 
+   bool in_dispatch_error_event_;
+   bool is_draining_pending_exceptions_ = false;
+-  HeapVector<Member<ErrorEvent> > pending_exceptions_;
++  HeapVector<std::pair<Member<ErrorEvent>, SanitizeScriptErrors>>
++      pending_exceptions_;
+ 
+   mojom::FrameLifecycleState lifecycle_state_;
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+index 6d1cff5006e44f35005858867b1ef20b3a323a79..d308d5ea00fddf8c730f9d7eeb9bf5f80f5bf216 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -571,7 +571,9 @@ String LocalDOMWindow::CheckAndGetJavascriptUrl(
+   return script_source;
+ }
+ 
+-void LocalDOMWindow::ExceptionThrown(ErrorEvent* event) {
++void LocalDOMWindow::ExceptionThrown(
++    ErrorEvent* event,
++    SanitizeScriptErrors sanitize_script_errors) {
+   MainThreadDebugger::Instance(GetIsolate())->ExceptionThrown(this, event);
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.h b/third_party/blink/renderer/core/frame/local_dom_window.h
+index 53be1a0f415dbd388404e0e53d27d38e41c67499..03e07e5dd0aeb38da45fad29e836d944e4af0289 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.h
++++ b/third_party/blink/renderer/core/frame/local_dom_window.h
+@@ -188,7 +188,7 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
+   HttpsState GetHttpsState() const final;
+   ResourceFetcher* Fetcher() final;
+   bool CanExecuteScripts(ReasonForCallingCanExecuteScripts) final;
+-  void ExceptionThrown(ErrorEvent*) final;
++  void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) final;
+   void AddInspectorIssue(AuditsIssue) final;
+   EventTarget* ErrorEventTarget() final { return this; }
+   KURL OutgoingReferrerUrl() const final;
+diff --git a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc
+index 8cfd4b8fa95a7333b6616a1313147e5b173c6866..06620d26be43508a0c2e3e163ec0f049edf946b8 100644
+--- a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc
++++ b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc
+@@ -97,7 +97,9 @@ ResourceFetcher* ShadowRealmGlobalScope::Fetcher() {
+   NOTREACHED();
+ }
+ 
+-void ShadowRealmGlobalScope::ExceptionThrown(ErrorEvent* error_event) {
++void ShadowRealmGlobalScope::ExceptionThrown(
++    ErrorEvent* error_event,
++    SanitizeScriptErrors sanitize_script_errors) {
+   NOTREACHED();
+ }
+ 
+diff --git a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h
+index 3143fa3c45749104e16bf96016d43efeeef6a04f..fabf4706ad2eedd4a0d00562b842276443840903 100644
+--- a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h
++++ b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h
+@@ -54,7 +54,7 @@ class CORE_EXPORT ShadowRealmGlobalScope final : public EventTarget,
+   String UserAgent() const override;
+   HttpsState GetHttpsState() const override;
+   ResourceFetcher* Fetcher() override;
+-  void ExceptionThrown(ErrorEvent* error_event) override;
++  void ExceptionThrown(ErrorEvent* error_event, SanitizeScriptErrors) override;
+   void AddInspectorIssue(AuditsIssue issue) override;
+   EventTarget* ErrorEventTarget() override;
+   FrameOrWorkerScheduler* GetScheduler() override;
+diff --git a/third_party/blink/renderer/core/testing/null_execution_context.h b/third_party/blink/renderer/core/testing/null_execution_context.h
+index e79f456deeb6d98d63ced61d2f92996d95a39e92..3bfa18387acbf99b511795ef93c991e4149d5a0c 100644
+--- a/third_party/blink/renderer/core/testing/null_execution_context.h
++++ b/third_party/blink/renderer/core/testing/null_execution_context.h
+@@ -49,7 +49,7 @@ class NullExecutionContext : public GarbageCollected<NullExecutionContext>,
+   void AddConsoleMessageImpl(ConsoleMessage*,
+                              bool discard_duplicates) override {}
+   void AddInspectorIssue(AuditsIssue) override {}
+-  void ExceptionThrown(ErrorEvent*) override {}
++  void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) override {}
+ 
+   void SetUpSecurityContextForTesting();
+ 
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+index 60b2d7b347ddfd7df12f3587ee94409460ff8c8c..5b896c83c687a19a39cdcb13b8a37422185bd79a 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+@@ -504,13 +504,16 @@ uint64_t DedicatedWorkerGlobalScope::NextPendingErrorEventId() {
+   return last_pending_error_event_id_;
+ }
+ 
+-void DedicatedWorkerGlobalScope::ExceptionThrown(ErrorEvent* event) {
++void DedicatedWorkerGlobalScope::ExceptionThrown(
++    ErrorEvent* event,
++    SanitizeScriptErrors sanitize_script_errors) {
+   DCHECK(IsContextThread());
+   const uint64_t next_id = NextPendingErrorEventId();
+   const auto result = pending_error_events_.insert(next_id, event);
+   CHECK(result.is_new_entry);
+   WorkerObjectProxy().ReportExceptionToWorkerObject(event->MessageForConsole(),
+-                                                    event->Location(), next_id);
++                                                    event->Location(), next_id,
++                                                    sanitize_script_errors);
+ }
+ 
+ void DedicatedWorkerGlobalScope::ExceptionUnhandled(uint64_t exception_id) {
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
+index 99ce1aac8dee7edd67128bc4e8290c4558fed240..aedc16de658c214b2cc321f29bf80976232d0838 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
+@@ -232,7 +232,7 @@ class CORE_EXPORT DedicatedWorkerGlobalScope final : public WorkerGlobalScope {
+ 
+   friend class DedicatedWorkerTest;
+ 
+-  void ExceptionThrown(ErrorEvent*) override;
++  void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) override;
+   uint64_t NextPendingErrorEventId();
+ 
+   DedicatedWorkerObjectProxy& WorkerObjectProxy() const;
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc b/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc
+index 7d838326ae0900519276716f23207a1b9483aef3..9ceaed0067a13348a65ee6b27b9b6f7687c47407 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc
+@@ -35,6 +35,7 @@
+ #include "third_party/blink/renderer/core/workers/dedicated_worker_thread.h"
+ #include "third_party/blink/renderer/core/workers/global_scope_creation_params.h"
+ #include "third_party/blink/renderer/core/workers/parent_execution_context_task_runners.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+@@ -340,7 +341,8 @@ void DedicatedWorkerMessagingProxy::PostMessageToWorkerObject(
+ void DedicatedWorkerMessagingProxy::DispatchErrorEvent(
+     const String& error_message,
+     const CrossThreadSourceLocation& cross_location,
+-    uint64_t exception_id) {
++    uint64_t exception_id,
++    SanitizeScriptErrors sanitize_script_errors) {
+   DCHECK(IsParentContextThread());
+   auto notify_handled = [&]() {
+     if (GetWorkerThread() && !AskedToTerminate()) {
+@@ -368,8 +370,17 @@ void DedicatedWorkerMessagingProxy::DispatchErrorEvent(
+   // the original Document, even if some of the workers along this chain have
+   // been terminated and garbage collected."
+   // https://html.spec.whatwg.org/C/#runtime-script-errors-2
++  const SanitizeScriptErrors effective_sanitize =
++      RuntimeEnabledFeatures::SanitizeWorkerErrorPropagationEnabled()
++          ? sanitize_script_errors
++          : SanitizeScriptErrors::kDoNotSanitize;
++
+   ErrorEvent* event = ErrorEvent::Create(error_message, location, nullptr);
+-  if (worker_object_->DispatchEvent(*event) !=
++  ErrorEvent* event_for_worker_object =
++      effective_sanitize == SanitizeScriptErrors::kSanitize
++          ? ErrorEvent::CreateSanitizedError()
++          : event;
++  if (worker_object_->DispatchEvent(*event_for_worker_object) !=
+       DispatchEventResult::kNotCanceled) {
+     notify_handled();
+     return;
+@@ -392,8 +403,7 @@ void DedicatedWorkerMessagingProxy::DispatchErrorEvent(
+           CrossThreadUnretained(GetWorkerThread())));
+ 
+   // Propagate an unhandled error to the parent context.
+-  const auto mute_script_errors = SanitizeScriptErrors::kDoNotSanitize;
+-  GetExecutionContext()->DispatchErrorEvent(event, mute_script_errors);
++  GetExecutionContext()->DispatchErrorEvent(event, effective_sanitize);
+ }
+ 
+ void DedicatedWorkerMessagingProxy::Trace(Visitor* visitor) const {
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.h b/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.h
+index 20426557e53871ac1cc116a0f08f5f2b9f4f04f8..b826fc6d1d1ca82bcf8066ddf7a1e2850952be4a 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.h
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.h
+@@ -92,8 +92,9 @@ class CORE_EXPORT DedicatedWorkerMessagingProxy
+                          const JavaScriptFrameworkDetectionResult& result);
+   void PostMessageToWorkerObject(BlinkTransferableMessage);
+   void DispatchErrorEvent(const String& error_message,
+-                          const CrossThreadSourceLocation& cross_location,
+-                          uint64_t exception_id);
++                          const CrossThreadSourceLocation&,
++                          uint64_t exception_id,
++                          SanitizeScriptErrors);
+ 
+   // Freezes the WorkerThread. `is_in_back_forward_cache` is true only when the
+   // page goes to back/forward cache.
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.cc b/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.cc
+index 5b0d4c79d3bc230767f6aec39d48677a3616d6f8..3e2c14bd62fdab348f308f6af09c01c686fae972 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.cc
+@@ -110,7 +110,8 @@ void DedicatedWorkerObjectProxy::ProcessHandledException(
+ void DedicatedWorkerObjectProxy::ReportExceptionToWorkerObject(
+     const String& error_message,
+     const SourceLocation* location,
+-    uint64_t exception_id) {
++    uint64_t exception_id,
++    SanitizeScriptErrors sanitize_script_errors) {
+   CrossThreadSourceLocation cross_thread_location =
+       CrossThreadSourceLocation::From(location);
+   PostCrossThreadTask(
+@@ -118,7 +119,8 @@ void DedicatedWorkerObjectProxy::ReportExceptionToWorkerObject(
+       FROM_HERE,
+       CrossThreadBindOnce(&DedicatedWorkerMessagingProxy::DispatchErrorEvent,
+                           messaging_proxy_weak_ptr_, error_message,
+-                          std::move(cross_thread_location), exception_id));
++                          std::move(cross_thread_location), exception_id,
++                          sanitize_script_errors));
+ }
+ 
+ void DedicatedWorkerObjectProxy::DidFailToFetchClassicScript() {
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.h b/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.h
+index 866cb2316ca0a43b80507d11c5fa773b52d01315..8d68d1ca0639b7de613fe0c673cd7cfdaf7c8754 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.h
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_object_proxy.h
+@@ -69,7 +69,8 @@ class CORE_EXPORT DedicatedWorkerObjectProxy : public ThreadedObjectProxyBase {
+   void PostMessageToWorkerObject(BlinkTransferableMessage);
+   void ReportExceptionToWorkerObject(const String& error_message,
+                                      const SourceLocation*,
+-                                     uint64_t exception_id);
++                                     uint64_t exception_id,
++                                     SanitizeScriptErrors);
+   void ProcessUnhandledException(uint64_t exception_id, WorkerThread*);
+   void ProcessHandledException(uint64_t exception_id, WorkerThread*);
+   void ProcessMessageFromWorkerObject(BlinkTransferableMessage, WorkerThread*);
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_test.cc b/third_party/blink/renderer/core/workers/dedicated_worker_test.cc
+index 7027222767cfbaa4a9e613345dde1de1ab1ead28..ac225bd87cefcd688703103f8ff8e288ef8e2ca9 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_test.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_test.cc
+@@ -79,13 +79,17 @@
+ #include "third_party/blink/renderer/core/workers/parent_execution_context_task_runners.h"
+ #include "third_party/blink/renderer/core/workers/worker_backing_thread_startup_data.h"
+ #include "third_party/blink/renderer/core/workers/worker_clients.h"
++#include "third_party/blink/renderer/core/workers/worker_global_scope.h"
+ #include "third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h"
+ #include "third_party/blink/renderer/core/workers/worker_settings.h"
+ #include "third_party/blink/renderer/core/workers/worker_thread.h"
+ #include "third_party/blink/renderer/core/workers/worker_thread_test_helper.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
++#include "third_party/blink/renderer/platform/bindings/source_location.h"
+ #include "third_party/blink/renderer/platform/graphics/begin_frame_provider_params.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/heap/visitor.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/fetch_client_settings_object_snapshot.h"
+@@ -1634,6 +1638,8 @@ constexpr char kErrorEventUrl[] = "http://another.origin/script.js";
+ constexpr unsigned kErrorEventLine = 7;
+ constexpr unsigned kErrorEventColumn = 13;
+ 
++// Collects "error" events fired at a target and runs the given closure once
++// the expected number of events has been observed.
+ class ErrorEventCollector final : public NativeEventListener {
+  public:
+   ErrorEventCollector(wtf_size_t expected_event_count,
+@@ -1676,17 +1682,167 @@ ErrorEvent* CreateErrorEventWithLocation(ScriptState* script_state) {
+ }
+ 
+ void DispatchErrorEventOnWorkerGlobalScope(
++    SanitizeScriptErrors sanitize_script_errors,
+     ExecutionContext* execution_context) {
+   auto* global_scope = To<WorkerGlobalScope>(execution_context);
+   ScriptState* script_state =
+       global_scope->ScriptController()->GetScriptState();
+   ScriptState::Scope scope(script_state);
+   global_scope->DispatchErrorEvent(CreateErrorEventWithLocation(script_state),
+-                                   SanitizeScriptErrors::kDoNotSanitize);
++                                   sanitize_script_errors);
++}
++
++// Dispatches a second error event on the worker global scope while the first
++// one is being dispatched, so that the second event goes through the pending
++// exception queue.
++class DispatchNestedErrorEventListener final : public NativeEventListener {
++ public:
++  void Invoke(ExecutionContext* execution_context, Event*) override {
++    DispatchErrorEventOnWorkerGlobalScope(SanitizeScriptErrors::kSanitize,
++                                          execution_context);
++  }
++};
++
++void DispatchNestedErrorEventOnWorkerGlobalScope(
++    ExecutionContext* execution_context) {
++  auto* global_scope = To<WorkerGlobalScope>(execution_context);
++  global_scope->addEventListener(
++      event_type_names::kError,
++      MakeGarbageCollected<DispatchNestedErrorEventListener>());
++  DispatchErrorEventOnWorkerGlobalScope(SanitizeScriptErrors::kDoNotSanitize,
++                                        execution_context);
++}
++
++void ExpectSanitizedErrorEvent(const ErrorEvent* event,
++                               ScriptState* script_state) {
++  ScriptState::Scope scope(script_state);
++  EXPECT_EQ(event->message(), "Script error.");
++  EXPECT_TRUE(event->filename().empty());
++  EXPECT_EQ(event->lineno(), 0u);
++  EXPECT_EQ(event->colno(), 0u);
++  EXPECT_TRUE(event->error(script_state).IsNull());
++}
++
++void ExpectUnsanitizedErrorEvent(const ErrorEvent* event) {
++  EXPECT_EQ(event->message(), kErrorEventMessage);
++  EXPECT_EQ(event->filename(), kErrorEventUrl);
++  EXPECT_EQ(event->lineno(), kErrorEventLine);
++  EXPECT_EQ(event->colno(), kErrorEventColumn);
+ }
+ 
+ }  // namespace
+ 
++TEST_F(DedicatedWorkerTest, ErrorEventFromMutedScriptSanitizedOnWorkerObject) {
++  // Script must run for the worker global scope to dispatch events.
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::RunLoop run_loop;
++  auto* collector =
++      MakeGarbageCollected<ErrorEventCollector>(1u, run_loop.QuitClosure());
++  WorkerObject()->addEventListener(event_type_names::kError, collector);
++
++  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                                        SanitizeScriptErrors::kSanitize));
++  run_loop.Run();
++
++  ScriptState* script_state = ToScriptStateForMainWorld(&GetFrame());
++  const auto& events = collector->Events();
++  ASSERT_EQ(events.size(), 1u);
++  ExpectSanitizedErrorEvent(events[0], script_state);
++}
++
++TEST_F(DedicatedWorkerTest,
++       ErrorEventFromMutedScriptPropagatesSanitizedToParentWindow) {
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::RunLoop run_loop;
++  auto* worker_collector = MakeGarbageCollected<ErrorEventCollector>(
++      1u, base::DoNothing(), /*prevent_default=*/false);
++  WorkerObject()->addEventListener(event_type_names::kError, worker_collector);
++
++  auto* window_collector =
++      MakeGarbageCollected<ErrorEventCollector>(1u, run_loop.QuitClosure());
++  GetFrame().DomWindow()->addEventListener(event_type_names::kError,
++                                           window_collector);
++
++  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                                        SanitizeScriptErrors::kSanitize));
++  run_loop.Run();
++
++  ScriptState* script_state = ToScriptStateForMainWorld(&GetFrame());
++  const auto& worker_events = worker_collector->Events();
++  ASSERT_EQ(worker_events.size(), 1u);
++  ExpectSanitizedErrorEvent(worker_events[0], script_state);
++
++  const auto& window_events = window_collector->Events();
++  ASSERT_EQ(window_events.size(), 1u);
++  ExpectSanitizedErrorEvent(window_events[0], script_state);
++}
++
++TEST_F(DedicatedWorkerTest,
++       ErrorEventFromMutedScriptUnsanitizedWhenFeatureDisabled) {
++  ScopedSanitizeWorkerErrorPropagationForTest scoped_feature(false);
++
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::RunLoop run_loop;
++  auto* collector =
++      MakeGarbageCollected<ErrorEventCollector>(1u, run_loop.QuitClosure());
++  WorkerObject()->addEventListener(event_type_names::kError, collector);
++
++  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                                        SanitizeScriptErrors::kSanitize));
++  run_loop.Run();
++
++  const auto& events = collector->Events();
++  ASSERT_EQ(events.size(), 1u);
++  ExpectUnsanitizedErrorEvent(events[0]);
++}
++
++TEST_F(DedicatedWorkerTest, ErrorEventFromUnmutedScriptReportedToWorkerObject) {
++  // Script must run for the worker global scope to dispatch events.
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::RunLoop run_loop;
++  auto* collector =
++      MakeGarbageCollected<ErrorEventCollector>(1u, run_loop.QuitClosure());
++  WorkerObject()->addEventListener(event_type_names::kError, collector);
++
++  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                                        SanitizeScriptErrors::kDoNotSanitize));
++  run_loop.Run();
++
++  const auto& events = collector->Events();
++  ASSERT_EQ(events.size(), 1u);
++  ExpectUnsanitizedErrorEvent(events[0]);
++}
++
++TEST_F(DedicatedWorkerTest,
++       NestedErrorEventFromMutedScriptSanitizedOnWorkerObject) {
++  // Script must run for the worker global scope to dispatch events.
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::RunLoop run_loop;
++  auto* collector =
++      MakeGarbageCollected<ErrorEventCollector>(2u, run_loop.QuitClosure());
++  WorkerObject()->addEventListener(event_type_names::kError, collector);
++
++  RunOnWorkerThread(
++      CrossThreadBindOnce(&DispatchNestedErrorEventOnWorkerGlobalScope));
++  run_loop.Run();
++
++  ScriptState* script_state = ToScriptStateForMainWorld(&GetFrame());
++  const auto& events = collector->Events();
++  ASSERT_EQ(events.size(), 2u);
++  ExpectUnsanitizedErrorEvent(events[0]);
++  ExpectSanitizedErrorEvent(events[1], script_state);
++}
++
+ TEST_F(DedicatedWorkerTest,
+        PendingErrorEventIdAdvancesPast32BitAndWrapsSafely) {
+   StartWorker();
+@@ -1722,7 +1878,8 @@ TEST_F(DedicatedWorkerTest,
+     GetFrame().DomWindow()->addEventListener(event_type_names::kError,
+                                              window_collector);
+     RunOnWorkerThread(
+-        CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope));
++        CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                            SanitizeScriptErrors::kDoNotSanitize));
+     run_loop.Run();
+     flush_dom_manipulation_queue();
+     GetFrame().DomWindow()->removeEventListener(event_type_names::kError,
+@@ -1909,7 +2066,8 @@ TEST_F(DedicatedWorkerTest, CanceledErrorEventClearedFromPendingErrorEvents) {
+       1u, run_loop.QuitClosure(), /*prevent_default=*/true);
+   WorkerObject()->addEventListener(event_type_names::kError, collector);
+ 
+-  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope));
++  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                                        SanitizeScriptErrors::kDoNotSanitize));
+   run_loop.Run();
+ 
+   // Flush the worker's DOMManipulation queue so ProcessHandledException runs.
+@@ -1940,7 +2098,8 @@ TEST_F(DedicatedWorkerTest, MissingWorkerObjectClearsPendingErrorEvents) {
+ 
+   WorkerMessagingProxy()->ClearWorkerObjectForTesting();
+ 
+-  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope));
++  RunOnWorkerThread(CrossThreadBindOnce(&DispatchErrorEventOnWorkerGlobalScope,
++                                        SanitizeScriptErrors::kDoNotSanitize));
+   // Run DedicatedWorkerMessagingProxy::DispatchErrorEvent on the parent thread.
+   test::RunPendingTasks();
+ 
+@@ -1965,4 +2124,724 @@ TEST_F(DedicatedWorkerTest, MissingWorkerObjectClearsPendingErrorEvents) {
+   EXPECT_EQ(GetPage().GetConsoleMessageStorage().size(), 0u);
+ }
+ 
++namespace {
++
++// Pauses the scheduler of `worker_thread` until its global scope is destroyed.
++class ScopedWorkerSchedulerPause final
++    : public GarbageCollected<ScopedWorkerSchedulerPause>,
++      public ExecutionContextLifecycleObserver {
++ public:
++  explicit ScopedWorkerSchedulerPause(WorkerThread* worker_thread)
++      : ExecutionContextLifecycleObserver(worker_thread->GlobalScope()),
++        pause_handle_(worker_thread->GetScheduler()->Pause()) {}
++
++  void ContextDestroyed() override { pause_handle_.reset(); }
++
++ private:
++  std::unique_ptr<scheduler::WorkerScheduler::PauseHandle> pause_handle_;
++};
++
++// Keeps objects on a worker's heap alive until the worker shuts down, without
++// creating references to them from the main thread.
++class WorkerHeapObjectRetainer final
++    : public GarbageCollected<WorkerHeapObjectRetainer>,
++      public Supplement<ExecutionContext> {
++ public:
++  static constexpr const char kSupplementName[] = "WorkerHeapObjectRetainer";
++
++  static WorkerHeapObjectRetainer& From(ExecutionContext& context) {
++    auto* retainer =
++        Supplement<ExecutionContext>::From<WorkerHeapObjectRetainer>(context);
++    if (!retainer) {
++      retainer = MakeGarbageCollected<WorkerHeapObjectRetainer>(context);
++      ProvideTo(context, retainer);
++    }
++    return *retainer;
++  }
++
++  explicit WorkerHeapObjectRetainer(ExecutionContext& context)
++      : Supplement<ExecutionContext>(context) {}
++
++  void Retain(DedicatedWorker* worker) { workers_.push_back(worker); }
++  void Retain(ScopedWorkerSchedulerPause* pause) { pauses_.push_back(pause); }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(workers_);
++    visitor->Trace(pauses_);
++    Supplement<ExecutionContext>::Trace(visitor);
++  }
++
++ private:
++  HeapVector<Member<DedicatedWorker>> workers_;
++  HeapVector<Member<ScopedWorkerSchedulerPause>> pauses_;
++};
++
++// Starts a nested worker from `parent_context`, which must be a worker global
++// scope. `did_terminate_event` is signaled when the nested worker thread has
++// shut down, and `terminated_event` when the parent has been notified of that.
++DedicatedWorker* StartNestedWorker(ExecutionContext* parent_context,
++                                   base::WaitableEvent* did_terminate_event,
++                                   base::WaitableEvent* terminated_event) {
++  DedicatedWorkerMessagingProxyForTest* proxy = nullptr;
++  auto* nested_worker = MakeGarbageCollected<DedicatedWorker>(
++      parent_context, KURL("http://fake.url/nested.js"),
++      WorkerOptions::Create(), [&](DedicatedWorker* worker) {
++        proxy = MakeGarbageCollected<DedicatedWorkerMessagingProxyForTest>(
++            parent_context, worker);
++        return proxy;
++      });
++  nested_worker->UpdateStateIfNeeded();
++  nested_worker->EmulateStartForTesting();
++  proxy->SetWorkerThreadTerminatedEvent(terminated_event);
++  proxy->GetDedicatedWorkerObjectProxy().SetDidTerminateWorkerThreadEvent(
++      did_terminate_event);
++  proxy->StartWorker(/*source_code=*/"");
++  proxy->GetDedicatedWorkerObjectProxy().WaitUntilDidEvaluateTopLevelScript();
++  WorkerHeapObjectRetainer::From(*parent_context).Retain(nested_worker);
++  return nested_worker;
++}
++
++}  // namespace
++
++// Regression test for https://crbug.com/570135707: a parent worker must finish
++// shutting down when a nested worker terminates just after the parent was asked
++// to terminate. The parent's shutdown task is queued first, so it shuts down
++// the parent's task queues before the nested worker's termination notice gets
++// to run there.
++TEST_F(DedicatedWorkerTest, NestedWorkerTerminatesWhileParentShutsDown) {
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::WaitableEvent nested_started;
++  base::WaitableEvent parent_termination_requested;
++  base::WaitableEvent nested_did_terminate;
++  base::WaitableEvent nested_terminated;
++
++  // Post directly instead of using `RunOnWorkerThread()`, which blocks the main
++  // thread until the task finishes. This task waits for the main thread to
++  // call `Terminate()`.
++  PostCrossThreadTask(
++      *GetWorkerThread()->GetTaskRunner(TaskType::kInternalTest), FROM_HERE,
++      CrossThreadBindOnce(
++          [](DedicatedWorkerThreadForTest* parent_thread,
++             base::WaitableEvent* nested_started,
++             base::WaitableEvent* parent_termination_requested,
++             base::WaitableEvent* nested_did_terminate,
++             base::WaitableEvent* nested_terminated) {
++            DedicatedWorker* nested_worker =
++                StartNestedWorker(parent_thread->GlobalScope(),
++                                  nested_did_terminate, nested_terminated);
++            nested_started->Signal();
++
++            // Once the parent's shutdown task is queued behind this one,
++            // terminate the nested worker and wait until it has posted its
++            // termination notice to the parent.
++            base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
++            parent_termination_requested->Wait();
++            nested_worker->terminate();
++            nested_did_terminate->Wait();
++          },
++          CrossThreadUnretained(GetWorkerThread()),
++          CrossThreadUnretained(&nested_started),
++          CrossThreadUnretained(&parent_termination_requested),
++          CrossThreadUnretained(&nested_did_terminate),
++          CrossThreadUnretained(&nested_terminated)));
++
++  {
++    base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
++    nested_started.Wait();
++  }
++  GetWorkerThread()->Terminate();
++  parent_termination_requested.Signal();
++
++  GetWorkerThread()->WaitForShutdownForTesting();
++  EXPECT_TRUE(nested_terminated.IsSignaled());
++  EXPECT_EQ(WorkerThread::ExitCode::kGracefullyTerminated,
++            GetWorkerThread()->GetExitCodeForTesting());
++}
++
++// Regression test for https://crbug.com/570135707: if a nested worker
++// terminates while its parent worker is paused, the parent must not be notified
++// while it stays paused, but must still be notified (and finish shutting down)
++// if it is terminated while paused.
++TEST_F(DedicatedWorkerTest, NestedWorkerTerminatesWhileParentPaused) {
++  StartWorker();
++  WaitUntilWorkerIsRunning();
++
++  base::WaitableEvent nested_did_terminate;
++  base::WaitableEvent nested_terminated;
++
++  RunOnWorkerThread(CrossThreadBindOnce(
++      [](DedicatedWorkerThreadForTest* parent_thread,
++         base::WaitableEvent* nested_did_terminate,
++         base::WaitableEvent* nested_terminated,
++         ExecutionContext* execution_context) {
++        DedicatedWorker* nested_worker = StartNestedWorker(
++            execution_context, nested_did_terminate, nested_terminated);
++        WorkerHeapObjectRetainer::From(*execution_context)
++            .Retain(MakeGarbageCollected<ScopedWorkerSchedulerPause>(
++                parent_thread));
++        nested_worker->terminate();
++      },
++      CrossThreadUnretained(GetWorkerThread()),
++      CrossThreadUnretained(&nested_did_terminate),
++      CrossThreadUnretained(&nested_terminated)));
++
++  {
++    base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
++    nested_did_terminate.Wait();
++  }
++
++  // Round-trip an unpausable task through the parent, which would give the
++  // termination notice a chance to run if it ignored the pause.
++  RunOnWorkerThread(CrossThreadBindOnce([](ExecutionContext*) {}));
++  EXPECT_FALSE(nested_terminated.IsSignaled());
++
++  GetWorkerThread()->Terminate();
++  GetWorkerThread()->WaitForShutdownForTesting();
++  EXPECT_TRUE(nested_terminated.IsSignaled());
++  EXPECT_EQ(WorkerThread::ExitCode::kGracefullyTerminated,
++            GetWorkerThread()->GetExitCodeForTesting());
++}
++
++class DedicatedWorkerPermissionsPolicyTest : public PageTestBase {
++ public:
++  void SetUp() override {
++    PageTestBase::SetUp();
++    NavigateTo(KURL("https://example.com/"));
++  }
++
++  DedicatedWorker* CreateWorkerWithAllow(const String& url,
++                                         const String& allow,
++                                         ExceptionState& exception_state) {
++    WorkerOptions* options = WorkerOptions::Create();
++    if (!allow.IsNull()) {
++      options->setAllow(allow);
++    }
++    return DedicatedWorker::Create(
++        GetFrame().DomWindow(),
++        MakeGarbageCollected<V8UnionTrustedScriptURLOrUSVString>(url), options,
++        exception_state);
++  }
++
++  std::unique_ptr<GlobalScopeCreationParams> CreateGlobalScopeCreationParams(
++      DedicatedWorker* worker,
++      const KURL& script_url,
++      std::string_view permissions_policy_header = "",
++      const KURL& final_response_url = KURL()) {
++    net::HttpResponseHeaders::Builder builder(net::HttpVersion(1, 1), "200 OK");
++    if (!permissions_policy_header.empty()) {
++      builder.AddHeader("Permissions-Policy", permissions_policy_header);
++    }
++    scoped_refptr<net::HttpResponseHeaders> headers = builder.Build();
++    return worker->CreateGlobalScopeCreationParams(
++        script_url,
++        final_response_url.IsNull() ? script_url : final_response_url,
++        mojo::NullReceiver(), mojo::NullReceiver(), headers.get());
++  }
++
++  void StartWorker(DedicatedWorker* worker) { worker->Start(); }
++
++  void DisableFeatureInCreator(
++      network::mojom::PermissionsPolicyFeature feature) {
++    network::ParsedPermissionsPolicy header_policy = {
++        network::ParsedPermissionsPolicyDeclaration(feature)};
++    GetFrame().DomWindow()->GetSecurityContext().SetPermissionsPolicy(
++        network::PermissionsPolicy::CreateFromParentPolicy(
++            /*parent_policy=*/nullptr, header_policy, /*container_policy=*/{},
++            GetFrame().DomWindow()->GetSecurityOrigin()->ToUrlOrigin()));
++    ASSERT_FALSE(GetFrame().DomWindow()->IsFeatureEnabled(feature));
++  }
++
++  const std::optional<network::ParsedPermissionsPolicy>& last_allow_parameter()
++      const {
++    return platform_->last_allow_parameter();
++  }
++
++ private:
++  ScopedTestingPlatformSupport<
++      FakeWebDedicatedWorkerHostFactoryClientPlatformSupport>
++      platform_;
++  ScopedPermissionsPolicyForDedicatedWorkersForTest scoped_feature_{true};
++};
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       SameOriginWorkerInheritsFeaturesByDefault) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker =
++      CreateWorkerWithAllow(script_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params = CreateGlobalScopeCreationParams(worker, script_url);
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       SameOriginWorkerCanRestrictFeaturesWithAllow) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker = CreateWorkerWithAllow(
++      script_url.GetString(), "geolocation; serial 'none'", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params = CreateGlobalScopeCreationParams(worker, script_url);
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       OpaqueOriginEmptyAllowOptionDisallowsAllDefaultSelfFeatures) {
++  DummyExceptionStateForTesting exception_state;
++  KURL data_url("data:text/javascript,");
++  DedicatedWorker* worker =
++      CreateWorkerWithAllow(data_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  worker->OnWorkerHostCreated(
++      mojo::NullRemote(), mojo::NullRemote(),
++      WebSecurityOrigin(SecurityOrigin::CreateUniqueOpaque()));
++  auto params = CreateGlobalScopeCreationParams(worker, data_url);
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       UnrecognizedFeatureLogsConsoleWarning) {
++  DummyExceptionStateForTesting exception_state;
++  DedicatedWorker* worker = CreateWorkerWithAllow(
++      "https://example.com/worker.js", "unknown-feature", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  ASSERT_EQ(GetPage().GetConsoleMessageStorage().size(), 1u);
++  EXPECT_EQ(GetPage().GetConsoleMessageStorage().at(0)->Message(),
++            "Unrecognized feature: 'unknown-feature'.");
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       DisallowedFeatureInCreatorFiresErrorEventAndLogsConsoleError) {
++  // Disable geolocation in the creator frame's PermissionsPolicy.
++  network::ParsedPermissionsPolicy header_policy = {
++      network::ParsedPermissionsPolicyDeclaration(
++          network::mojom::PermissionsPolicyFeature::kGeolocation)};
++  GetFrame().DomWindow()->GetSecurityContext().SetPermissionsPolicy(
++      network::PermissionsPolicy::CreateFromParentPolicy(
++          /*parent_policy=*/nullptr, header_policy, /*container_policy=*/{},
++          GetFrame().DomWindow()->GetSecurityOrigin()->ToUrlOrigin()));
++  ASSERT_FALSE(GetFrame().DomWindow()->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++
++  // Creating a worker without requesting 'geolocation' (or explicitly setting
++  // "geolocation 'none'") should succeed even though geolocation is disabled in
++  // the creator context.
++  {
++    DummyExceptionStateForTesting exception_state;
++    DedicatedWorker* worker = CreateWorkerWithAllow(
++        "https://example.com/worker.js", "geolocation 'none'", exception_state);
++    ASSERT_FALSE(exception_state.HadException());
++    ASSERT_TRUE(worker);
++    auto* counter = MakeGarbageCollected<CountingEventListener>();
++    worker->addEventListener(event_type_names::kError, counter);
++    test::RunPendingTasks();
++    EXPECT_EQ(counter->count(), 0);
++    EXPECT_EQ(GetPage().GetConsoleMessageStorage().size(), 0u);
++  }
++
++  // Requesting 'geolocation' when it is disabled in the creator context logs a
++  // console error naming the feature and dispatches an error event
++  // asynchronously.
++  {
++    DummyExceptionStateForTesting exception_state;
++    DedicatedWorker* worker = CreateWorkerWithAllow(
++        "https://example.com/worker.js", "geolocation", exception_state);
++    ASSERT_FALSE(exception_state.HadException());
++    ASSERT_TRUE(worker);
++    auto* counter = MakeGarbageCollected<CountingEventListener>();
++    worker->addEventListener(event_type_names::kError, counter);
++
++    ASSERT_EQ(GetPage().GetConsoleMessageStorage().size(), 1u);
++    EXPECT_EQ(GetPage().GetConsoleMessageStorage().at(0)->Message(),
++              "Permissions-Policy feature 'geolocation' specified in the "
++              "'allow' option cannot be delegated by the creating context "
++              "to the worker script's origin.");
++    test::RunPendingTasks();
++    EXPECT_EQ(counter->count(), 1);
++  }
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       AllowedFeaturesForOpaqueOriginWithDefaultPolicySucceed) {
++  DummyExceptionStateForTesting exception_state;
++  KURL data_url("data:text/javascript,");
++  DedicatedWorker* worker = CreateWorkerWithAllow(
++      data_url.GetString(), "geolocation; usb", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  worker->OnWorkerHostCreated(
++      mojo::NullRemote(), mojo::NullRemote(),
++      WebSecurityOrigin(SecurityOrigin::CreateUniqueOpaque()));
++  auto params = CreateGlobalScopeCreationParams(worker, data_url);
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       DisallowedFeatureForScriptOriginFiresErrorEventAndLogsConsoleError) {
++  url::Origin creator_origin =
++      GetFrame().DomWindow()->GetSecurityOrigin()->ToUrlOrigin();
++  network::ParsedPermissionsPolicyDeclaration decl(
++      network::mojom::PermissionsPolicyFeature::kGeolocation);
++  decl.self_if_matches = creator_origin;
++  network::ParsedPermissionsPolicy header_policy = {decl};
++  GetFrame().DomWindow()->GetSecurityContext().SetPermissionsPolicy(
++      network::PermissionsPolicy::CreateFromParentPolicy(
++          /*parent_policy=*/nullptr, header_policy, /*container_policy=*/{},
++          creator_origin));
++  ASSERT_TRUE(GetFrame().DomWindow()->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++
++  // Opaque-origin (data: URL) worker cannot be delegated 'geolocation' when
++  // the creator declared `geolocation=(self)`.
++  DummyExceptionStateForTesting exception_state;
++  DedicatedWorker* worker = CreateWorkerWithAllow(
++      "data:text/javascript,", "geolocation", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++  auto* counter = MakeGarbageCollected<CountingEventListener>();
++  worker->addEventListener(event_type_names::kError, counter);
++
++  ASSERT_EQ(GetPage().GetConsoleMessageStorage().size(), 1u);
++  EXPECT_EQ(GetPage().GetConsoleMessageStorage().at(0)->Message(),
++            "Permissions-Policy feature 'geolocation' specified in the "
++            "'allow' option cannot be delegated by the creating context "
++            "to the worker script's origin.");
++  test::RunPendingTasks();
++  EXPECT_EQ(counter->count(), 1);
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       DisallowedFeatureDoesNotFireSynchronousErrorEvent) {
++  DisableFeatureInCreator(
++      network::mojom::PermissionsPolicyFeature::kGeolocation);
++
++  WorkerOptions* options = WorkerOptions::Create();
++  options->setAllow("geolocation");
++  DedicatedWorker* worker = MakeGarbageCollected<DedicatedWorker>(
++      GetFrame().DomWindow(), KURL("https://example.com/worker.js"), options);
++  worker->UpdateStateIfNeeded();
++
++  auto* counter = MakeGarbageCollected<CountingEventListener>();
++  worker->addEventListener(event_type_names::kError, counter);
++
++  StartWorker(worker);
++  // No error event should be dispatched synchronously during Start().
++  EXPECT_EQ(counter->count(), 0);
++
++  test::RunPendingTasks();
++  EXPECT_EQ(counter->count(), 1);
++  EXPECT_FALSE(worker->HasPendingActivity());
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       DisallowedFeatureUnreferencedWorkerFiresErrorAndDoesNotLeak) {
++  DisableFeatureInCreator(
++      network::mojom::PermissionsPolicyFeature::kGeolocation);
++
++  const int initial_proxy_count = ThreadedMessagingProxyBase::ProxyCount();
++  Persistent<CountingEventListener> counter =
++      MakeGarbageCollected<CountingEventListener>();
++  WeakPersistent<DedicatedWorker> weak_worker;
++  {
++    DummyExceptionStateForTesting exception_state;
++    DedicatedWorker* worker = CreateWorkerWithAllow(
++        "https://example.com/worker.js", "geolocation", exception_state);
++    ASSERT_FALSE(exception_state.HadException());
++    ASSERT_TRUE(worker);
++    worker->addEventListener(event_type_names::kError, counter.Get());
++    weak_worker = worker;
++  }
++
++  // GC before the posted error task runs must not collect the worker before
++  // its error listener fires.
++  ThreadState::Current()->CollectAllGarbageForTesting();
++  EXPECT_TRUE(weak_worker);
++
++  test::RunPendingTasks();
++  EXPECT_EQ(counter->count(), 1);
++
++  // After the error event is dispatched, neither the DedicatedWorker nor its
++  // messaging proxy should leak until ContextDestroyed().
++  ThreadState::Current()->CollectAllGarbageForTesting();
++  EXPECT_FALSE(weak_worker);
++  EXPECT_EQ(ThreadedMessagingProxyBase::ProxyCount(), initial_proxy_count);
++}
++
++TEST_F(
++    DedicatedWorkerPermissionsPolicyTest,
++    DisallowedFeatureTerminatedBeforeErrorTaskSuppressesErrorAndDoesNotLeak) {
++  DisableFeatureInCreator(
++      network::mojom::PermissionsPolicyFeature::kGeolocation);
++
++  const int initial_proxy_count = ThreadedMessagingProxyBase::ProxyCount();
++  Persistent<CountingEventListener> counter =
++      MakeGarbageCollected<CountingEventListener>();
++  WeakPersistent<DedicatedWorker> weak_worker;
++  {
++    DummyExceptionStateForTesting exception_state;
++    DedicatedWorker* worker = CreateWorkerWithAllow(
++        "https://example.com/worker.js", "geolocation", exception_state);
++    ASSERT_FALSE(exception_state.HadException());
++    ASSERT_TRUE(worker);
++    worker->addEventListener(event_type_names::kError, counter.Get());
++    worker->terminate();
++    weak_worker = worker;
++  }
++
++  test::RunPendingTasks();
++  EXPECT_EQ(counter->count(), 0);
++
++  ThreadState::Current()->CollectAllGarbageForTesting();
++  EXPECT_FALSE(weak_worker);
++  EXPECT_EQ(ThreadedMessagingProxyBase::ProxyCount(), initial_proxy_count);
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       FeatureDisabledInheritsCreatorPermissionsPolicy) {
++  ScopedPermissionsPolicyForDedicatedWorkersForTest scoped_feature(false);
++
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker = CreateWorkerWithAllow(
++      script_url.GetString(), "geolocation 'none'", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params = CreateGlobalScopeCreationParams(worker, script_url, "usb=()");
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest, HeaderRestrictsDelegatedFeatures) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker =
++      CreateWorkerWithAllow(script_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params =
++      CreateGlobalScopeCreationParams(worker, script_url, "serial=()");
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kGeolocation));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++  EXPECT_EQ(GetPage().GetConsoleMessageStorage().size(), 0u);
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       HeaderCannotEnableFeaturesThatWereNotDelegated) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker = CreateWorkerWithAllow(
++      script_url.GetString(), "usb 'none'", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params =
++      CreateGlobalScopeCreationParams(worker, script_url, "usb=(self)");
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       HeaderUnrecognizedFeatureLogsWarning) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker =
++      CreateWorkerWithAllow(script_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params = CreateGlobalScopeCreationParams(
++      worker, script_url, "serial=(), unknown-feature=()");
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_FALSE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kUsb));
++  EXPECT_EQ(GetPage().GetConsoleMessageStorage().size(), 0u);
++  ASSERT_EQ(params->permissions_policy_console_messages.size(), 1u);
++  EXPECT_EQ(params->permissions_policy_console_messages[0].first,
++            mojom::blink::ConsoleMessageLevel::kWarning);
++  EXPECT_EQ(params->permissions_policy_console_messages[0].second,
++            "Error with Permissions-Policy header: Unrecognized feature: "
++            "'unknown-feature'.");
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       InvalidHeaderLogsErrorAndIsIgnored) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  DedicatedWorker* worker =
++      CreateWorkerWithAllow(script_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params = CreateGlobalScopeCreationParams(worker, script_url, "serial=(");
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++  EXPECT_EQ(GetPage().GetConsoleMessageStorage().size(), 0u);
++  ASSERT_EQ(params->permissions_policy_console_messages.size(), 1u);
++  EXPECT_EQ(params->permissions_policy_console_messages[0].first,
++            mojom::blink::ConsoleMessageLevel::kError);
++  EXPECT_EQ(params->permissions_policy_console_messages[0].second,
++            "Error with Permissions-Policy header: Parse of permissions policy "
++            "failed because of errors reported by structured header parser.");
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest, LocalSchemeResponseIgnoresHeader) {
++  DummyExceptionStateForTesting exception_state;
++  KURL script_url("https://example.com/worker.js");
++  KURL data_url("data:text/javascript,");
++  DedicatedWorker* worker =
++      CreateWorkerWithAllow(script_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  auto params = CreateGlobalScopeCreationParams(worker, script_url, "serial=()",
++                                                data_url);
++  ASSERT_TRUE(params->worker_permissions_policy);
++  EXPECT_TRUE(params->worker_permissions_policy->IsFeatureEnabled(
++      network::mojom::PermissionsPolicyFeature::kSerial));
++  EXPECT_TRUE(params->permissions_policy_console_messages.empty());
++  EXPECT_EQ(GetPage().GetConsoleMessageStorage().size(), 0u);
++}
++
++TEST_F(DedicatedWorkerPermissionsPolicyTest,
++       AllowParameterPassedToHostFactoryClient) {
++  DummyExceptionStateForTesting exception_state;
++  const KURL script_url("https://example.com/worker.js");
++  const url::Origin origin =
++      GetFrame().DomWindow()->GetSecurityOrigin()->ToUrlOrigin();
++
++  // Without an `allow` option, an empty allow_parameter is passed.
++  DedicatedWorker* default_worker =
++      CreateWorkerWithAllow(script_url.GetString(), String(), exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(default_worker);
++  ASSERT_TRUE(last_allow_parameter().has_value());
++  EXPECT_TRUE(last_allow_parameter()->empty());
++
++  // With an `allow` option, the parsed declarations are passed through.
++  DedicatedWorker* restricted_worker = CreateWorkerWithAllow(
++      script_url.GetString(), "geolocation; serial 'none'", exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(restricted_worker);
++  ASSERT_TRUE(last_allow_parameter().has_value());
++  ASSERT_EQ(last_allow_parameter()->size(), 2u);
++
++  const auto& geo_decl = (*last_allow_parameter())[0];
++  EXPECT_EQ(geo_decl.feature,
++            network::mojom::PermissionsPolicyFeature::kGeolocation);
++  EXPECT_TRUE(geo_decl.Contains(origin));
++
++  const auto& serial_decl = (*last_allow_parameter())[1];
++  EXPECT_EQ(serial_decl.feature,
++            network::mojom::PermissionsPolicyFeature::kSerial);
++  EXPECT_FALSE(serial_decl.Contains(origin));
++}
++
++TEST_F(DedicatedWorkerTest, PermissionsPolicyInWorkerGlobalScope) {
++  ScopedTestingPlatformSupport<
++      FakeWebDedicatedWorkerHostFactoryClientPlatformSupport>
++      platform;
++  ScopedPermissionsPolicyForDedicatedWorkersForTest scoped_feature(true);
++
++  const KURL& script_url = WorkerMessagingProxy()->script_url();
++  scoped_refptr<SecurityOrigin> security_origin =
++      SecurityOrigin::Create(script_url);
++  GetFrame().DomWindow()->GetSecurityContext().SetSecurityOriginForTesting(
++      security_origin);
++  GetFrame().DomWindow()->GetSecurityContext().SetPermissionsPolicy(
++      network::PermissionsPolicy::CreateFromParentPolicy(
++          /*parent_policy=*/nullptr, /*header_policy=*/{},
++          /*container_policy=*/{}, security_origin->ToUrlOrigin()));
++
++  DummyExceptionStateForTesting exception_state;
++  WorkerOptions* options = WorkerOptions::Create();
++  options->setAllow("usb 'none'");
++  DedicatedWorker* worker = DedicatedWorker::Create(
++      GetFrame().DomWindow(),
++      MakeGarbageCollected<V8UnionTrustedScriptURLOrUSVString>(
++          script_url.GetString()),
++      options, exception_state);
++  ASSERT_FALSE(exception_state.HadException());
++  ASSERT_TRUE(worker);
++
++  net::HttpResponseHeaders::Builder builder(net::HttpVersion(1, 1), "200 OK");
++  builder.AddHeader("Permissions-Policy", "serial=(), unknown-feature=()");
++  scoped_refptr<net::HttpResponseHeaders> headers = builder.Build();
++
++  StartWorker("", worker->CreateGlobalScopeCreationParams(
++                      script_url, script_url, mojo::NullReceiver(),
++                      mojo::NullReceiver(), headers.get()));
++  WaitUntilWorkerIsRunning();
++
++  RunOnWorkerThread(
++      CrossThreadBindOnce([](ExecutionContext* execution_context) {
++        EXPECT_TRUE(execution_context->IsFeatureEnabled(
++            network::mojom::PermissionsPolicyFeature::kGeolocation));
++        EXPECT_FALSE(execution_context->IsFeatureEnabled(
++            network::mojom::PermissionsPolicyFeature::kUsb));
++        EXPECT_FALSE(execution_context->IsFeatureEnabled(
++            network::mojom::PermissionsPolicyFeature::kSerial));
++
++        auto* worker_global_scope = To<WorkerGlobalScope>(execution_context);
++        ConsoleMessageStorage* console_messages =
++            worker_global_scope->GetThread()->GetConsoleMessageStorage();
++        ASSERT_EQ(console_messages->size(), 1u);
++        EXPECT_EQ(console_messages->at(0)->GetSource(),
++                  mojom::blink::ConsoleMessageSource::kSecurity);
++        EXPECT_EQ(console_messages->at(0)->GetLevel(),
++                  mojom::blink::ConsoleMessageLevel::kWarning);
++        EXPECT_EQ(console_messages->at(0)->Message(),
++                  "Error with Permissions-Policy header: Unrecognized feature: "
++                  "'unknown-feature'.");
++      }));
++}
++
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.cc b/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.cc
+index f3e7f57c81d4e7d10858ff0d6fd57b9838b58a19..3fa1eacc728d05b855e1e5fc779cd713a0b1c073 100644
+--- a/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.cc
++++ b/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.cc
+@@ -8,6 +8,7 @@
+ #include "third_party/blink/public/common/loader/javascript_framework_detection.h"
+ #include "third_party/blink/renderer/core/exported/web_shared_worker_impl.h"
+ #include "third_party/blink/renderer/platform/bindings/source_location.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/main_thread.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+@@ -36,7 +37,8 @@ void SharedWorkerReportingProxy::CountFeature(WebFeature feature) {
+ 
+ void SharedWorkerReportingProxy::ReportException(
+     const String& error_message,
+-    const SourceLocation* location) {
++    const SourceLocation* location,
++    SanitizeScriptErrors sanitize_script_errors) {
+   DCHECK(!IsMainThread());
+   // Exceptions during the script evaluation phase are reported to the clients,
+   // but runtime errors after evaluation are not.
+@@ -47,20 +49,32 @@ void SharedWorkerReportingProxy::ReportException(
+     return;
+   }
+ 
++  String message = error_message;
++  String source_url = location->Url();
++  int line_number = location->LineNumber();
++  int column_number = location->ColumnNumber();
++
++  if (sanitize_script_errors == SanitizeScriptErrors::kSanitize &&
++      RuntimeEnabledFeatures::SanitizeWorkerErrorPropagationEnabled()) {
++    message = "Script error.";
++    source_url = "";
++    line_number = 0;
++    column_number = 0;
++  }
++
+   // TODO(https://crbug.com/438606270): This is a heuristic to distinguish parse
+   // errors from runtime errors during evaluation. "SyntaxError" indicates a
+   // script parsing failure, which should dispatch a generic `Event`. Other
+   // errors that occur during script evaluation are considered runtime errors
+   // and should dispatch a detailed `ErrorEvent`. This should be replaced with a
+   // more robust mechanism if one becomes available.
+-  const bool is_eval_error = !error_message.contains("SyntaxError");
++  const bool is_eval_error = !message.contains("SyntaxError");
+ 
+-  PostCrossThreadTask(
+-      *main_thread_task_runner_, FROM_HERE,
+-      CrossThreadBindOnce(
+-          &WebSharedWorkerImpl::ReportException, CrossThreadUnretained(worker_.get()),
+-          error_message, location->Url(), location->LineNumber(),
+-          location->ColumnNumber(), is_eval_error));
++  PostCrossThreadTask(*main_thread_task_runner_, FROM_HERE,
++                      CrossThreadBindOnce(&WebSharedWorkerImpl::ReportException,
++                                          CrossThreadUnretained(worker_.get()),
++                                          message, source_url, line_number,
++                                          column_number, is_eval_error));
+ }
+ 
+ void SharedWorkerReportingProxy::ReportConsoleMessage(
+diff --git a/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.h b/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.h
+index e71a96003859f27edf4981a3b377b8f3e25ee947..77c9945341d71563ce8581425330ee8d59d8b735 100644
+--- a/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.h
++++ b/third_party/blink/renderer/core/workers/shared_worker_reporting_proxy.h
+@@ -31,7 +31,8 @@ class SharedWorkerReportingProxy final
+   // WorkerReportingProxy methods:
+   void CountFeature(WebFeature) override;
+   void ReportException(const String&,
+-                       const SourceLocation*) override;
++                       const SourceLocation*,
++                       SanitizeScriptErrors) override;
+   void ReportConsoleMessage(mojom::ConsoleMessageSource,
+                             mojom::ConsoleMessageLevel,
+                             const String& message,
+diff --git a/third_party/blink/renderer/core/workers/worker_global_scope.cc b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+index 9914f6617d217a4ac05a2e004c40e3feec59e943..38313c677bb556a94ef453a6697cb1b59efd4d96 100644
+--- a/third_party/blink/renderer/core/workers/worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+@@ -984,9 +984,11 @@ WorkerGlobalScope::WorkerGlobalScope(
+       std::move(creation_params->worker_permissions_policy));
+ }
+ 
+-void WorkerGlobalScope::ExceptionThrown(ErrorEvent* event) {
++void WorkerGlobalScope::ExceptionThrown(
++    ErrorEvent* event,
++    SanitizeScriptErrors sanitize_script_errors) {
+   ReportingProxy().ReportException(event->MessageForConsole(),
+-                                   event->Location());
++                                   event->Location(), sanitize_script_errors);
+   if (WorkerThreadDebugger* debugger =
+           WorkerThreadDebugger::From(GetThread()->GetIsolate())) {
+     debugger->ExceptionThrown(GetThread(), event);
+diff --git a/third_party/blink/renderer/core/workers/worker_global_scope.h b/third_party/blink/renderer/core/workers/worker_global_scope.h
+index 92ca72a28893a38aea8d9626444668b9ff82f561..3d96a4cca1b1973ff11734934c74e83b4ecf1518 100644
+--- a/third_party/blink/renderer/core/workers/worker_global_scope.h
++++ b/third_party/blink/renderer/core/workers/worker_global_scope.h
+@@ -313,7 +313,7 @@ class CORE_EXPORT WorkerGlobalScope
+   // Reports the exception to `ReportingProxy()` and `WorkerThreadDebugger`.
+   // Subclasses that coordinate error handling asynchronously with a parent
+   // context (e.g., `DedicatedWorkerGlobalScope`) override this method.
+-  void ExceptionThrown(ErrorEvent*) override;
++  void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) override;
+   void RemoveURLFromMemoryCache(const KURL&) final;
+ 
+   void FetchClassicScript(
+diff --git a/third_party/blink/renderer/core/workers/worker_reporting_proxy.h b/third_party/blink/renderer/core/workers/worker_reporting_proxy.h
+index 35839b8306750c868d30f687f4ef0073b515ee1b..9129bf3b86008e9a2915698943b6de1862e15063 100644
+--- a/third_party/blink/renderer/core/workers/worker_reporting_proxy.h
++++ b/third_party/blink/renderer/core/workers/worker_reporting_proxy.h
+@@ -32,6 +32,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_WORKER_REPORTING_PROXY_H_
+ 
+ #include "third_party/blink/public/mojom/devtools/console_message.mojom-blink-forward.h"
++#include "third_party/blink/renderer/bindings/core/v8/sanitize_script_errors.h"
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/frame/web_feature_forward.h"
+ #include "third_party/blink/renderer/platform/bindings/source_location.h"
+@@ -55,7 +56,8 @@ class CORE_EXPORT WorkerReportingProxy {
+   // TODO(crbug.com/462588571): Try converting these to pass SourceLocation
+   // by const reference.
+   virtual void ReportException(const String& error_message,
+-                               const SourceLocation*) {}
++                               const SourceLocation*,
++                               SanitizeScriptErrors) {}
+   virtual void ReportConsoleMessage(mojom::ConsoleMessageSource,
+                                     mojom::ConsoleMessageLevel,
+                                     const String& message,
+diff --git a/third_party/blink/renderer/core/workers/worker_thread_test_helper.h b/third_party/blink/renderer/core/workers/worker_thread_test_helper.h
+index e0c68cefdde06cc1bc5b5db74da4208d262a0d28..b52c34e318ad89b53ebf855922672a30923c7bae 100644
+--- a/third_party/blink/renderer/core/workers/worker_thread_test_helper.h
++++ b/third_party/blink/renderer/core/workers/worker_thread_test_helper.h
+@@ -122,7 +122,7 @@ class FakeWorkerGlobalScope : public WorkerGlobalScope {
+   }
+   bool IsOffMainThreadScriptFetchDisabled() override { return true; }
+ 
+-  void ExceptionThrown(ErrorEvent*) override {}
++  void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) override {}
+ 
+   // Returns a token uniquely identifying this fake worker.
+   WorkerToken GetWorkerToken() const final { return token_; }
+diff --git a/third_party/blink/renderer/core/workers/worklet_global_scope.cc b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+index 17121252144838cc6b65f2f36461b5e9c76e7dd8..d66935e78c149b7c69ae1bf40e3af04f66ce65ec 100644
+--- a/third_party/blink/renderer/core/workers/worklet_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+@@ -232,7 +232,9 @@ void WorkletGlobalScope::AddInspectorIssue(AuditsIssue issue) {
+   }
+ }
+ 
+-void WorkletGlobalScope::ExceptionThrown(ErrorEvent* error_event) {
++void WorkletGlobalScope::ExceptionThrown(
++    ErrorEvent* error_event,
++    SanitizeScriptErrors sanitize_script_errors) {
+   if (IsMainThreadWorkletGlobalScope()) {
+     if (!frame_) {
+       return;
+diff --git a/third_party/blink/renderer/core/workers/worklet_global_scope.h b/third_party/blink/renderer/core/workers/worklet_global_scope.h
+index bfd06b6c9483a81d25dc25fb186d39613968b198..7130b766a1d8067f9d61b706209798d21110f417 100644
+--- a/third_party/blink/renderer/core/workers/worklet_global_scope.h
++++ b/third_party/blink/renderer/core/workers/worklet_global_scope.h
+@@ -62,7 +62,7 @@ class CORE_EXPORT WorkletGlobalScope : public WorkerOrWorkletGlobalScope {
+   bool IsContextThread() const final;
+   void AddConsoleMessageImpl(ConsoleMessage*, bool discard_duplicates) final;
+   void AddInspectorIssue(AuditsIssue) final;
+-  void ExceptionThrown(ErrorEvent*) final;
++  void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) final;
+   CoreProbeSink* GetProbeSink() final;
+   scoped_refptr<base::SingleThreadTaskRunner> GetTaskRunner(TaskType) final;
+   FrameOrWorkerScheduler* GetScheduler() final;
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.cc b/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.cc
+index ad84fc0f46895fdf159215f25701c7002bb521e7..18477e058968e9bcf12dea1030e1af8d68b07350 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.cc
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.cc
+@@ -121,7 +121,8 @@ void ServiceWorkerGlobalScopeProxy::CountFeature(WebFeature feature) {
+ 
+ void ServiceWorkerGlobalScopeProxy::ReportException(
+     const String& error_message,
+-    const SourceLocation* location) {
++    const SourceLocation* location,
++    SanitizeScriptErrors sanitize_script_errors) {
+   DCHECK_CALLED_ON_VALID_THREAD(worker_thread_checker_);
+   Client().ReportException(error_message, location->LineNumber(),
+                            location->ColumnNumber(), location->Url());
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.h b/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.h
+index 66f4893db11254bcd0497ac72f0c21dafb0dc739..0a32f4787d56e33cdfaeaf4e7fb1af4acc20723a 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.h
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_global_scope_proxy.h
+@@ -123,7 +123,8 @@ class ServiceWorkerGlobalScopeProxy final : public WebServiceWorkerContextProxy,
+   // WorkerReportingProxy overrides:
+   void CountFeature(WebFeature) override;
+   void ReportException(const String& error_message,
+-                       const SourceLocation*) override;
++                       const SourceLocation*,
++                       SanitizeScriptErrors) override;
+   void ReportConsoleMessage(mojom::ConsoleMessageSource,
+                             mojom::ConsoleMessageLevel,
+                             const String& message,
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 9ddb41452a884b9a0d5ebc38b8a91d4621af7d1e..5f0709afbeabf7544e6b11857693f21e0eb0a4a8 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -5598,6 +5598,10 @@
+       name: "SanitizerAPI",
+       status: "stable",
+     },
++    {
++      name: "SanitizeWorkerErrorPropagation",
++      status: "stable",
++    },
+     {
+       name: "ScopedViewTransitionSizeContainment",
+       status: "stable",
+diff --git a/third_party/blink/web_tests/http/tests/workers/dedicated-worker-import-cross-origin-muted-error.html b/third_party/blink/web_tests/http/tests/workers/dedicated-worker-import-cross-origin-muted-error.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..1720632684a0bf3e7135e4a09ad24d78be37c7af
+--- /dev/null
++++ b/third_party/blink/web_tests/http/tests/workers/dedicated-worker-import-cross-origin-muted-error.html
+@@ -0,0 +1,100 @@
++<!DOCTYPE html>
++<title>DedicatedWorker: worker.onerror should be muted for cross-origin script errors</title>
++<script src="../resources/testharness.js"></script>
++<script src="../resources/testharnessreport.js"></script>
++<script>
++setup({ allow_uncaught_exception: true });
++
++function assert_muted_error_event(e) {
++  assert_equals(e.message, "Script error.", "Message should be muted");
++  assert_equals(e.filename, "", "Filename should be muted");
++  assert_equals(e.lineno, 0, "Lineno should be muted");
++  assert_equals(e.colno, 0, "Colno should be muted");
++  assert_equals(e.error, null, "Error should be muted");
++}
++
++promise_test(async t => {
++  const worker = new Worker("resources/worker-import-muted.js");
++  t.add_cleanup(() => worker.terminate());
++
++  const e = await new Promise(resolve => {
++    worker.onerror = event => {
++      event.preventDefault();
++      resolve(event);
++    };
++  });
++
++  assert_muted_error_event(e);
++}, "DedicatedWorker worker.onerror should be muted for cross-origin script errors via importScripts.");
++
++promise_test(async t => {
++  const worker = new Worker("resources/worker-import-muted.js");
++  t.add_cleanup(() => worker.terminate());
++
++  const e = await new Promise(resolve => {
++    window.addEventListener("error", event => {
++      event.preventDefault();
++      resolve(event);
++    }, { once: true });
++  });
++
++  assert_muted_error_event(e);
++}, "DedicatedWorker unhandled cross-origin script error should propagate muted to window.");
++
++promise_test(async t => {
++  const childWorkerUrl = new URL("resources/worker-import-muted.js", location.href).href;
++  const parentScript = `
++    const child = new Worker(${JSON.stringify(childWorkerUrl)});
++    let childError;
++    child.onerror = e => {
++      childError = {
++        message: e.message,
++        filename: e.filename,
++        lineno: e.lineno,
++        colno: e.colno,
++        error: e.error,
++      };
++    };
++    self.addEventListener("error", e => {
++      e.preventDefault();
++      postMessage({
++        childError,
++        parentScopeError: {
++          message: e.message,
++          filename: e.filename,
++          lineno: e.lineno,
++          colno: e.colno,
++          error: e.error,
++        },
++      });
++    });
++  `;
++  const blob = new Blob([parentScript], { type: "text/javascript" });
++  const blobUrl = URL.createObjectURL(blob);
++  const parentWorker = new Worker(blobUrl);
++  t.add_cleanup(() => {
++    parentWorker.terminate();
++    URL.revokeObjectURL(blobUrl);
++  });
++
++  const data = await new Promise(resolve => {
++    parentWorker.onmessage = event => resolve(event.data);
++  });
++
++  assert_muted_error_event(data.childError);
++  assert_muted_error_event(data.parentScopeError);
++}, "Nested DedicatedWorker cross-origin script error should be muted on child.onerror and parent DedicatedWorkerGlobalScope.");
++
++promise_test(async t => {
++  const worker = new SharedWorker("resources/worker-import-muted.js");
++
++  const e = await new Promise(resolve => {
++    worker.onerror = event => {
++      event.preventDefault();
++      resolve(event);
++    };
++  });
++
++  assert_muted_error_event(e);
++}, "SharedWorker worker.onerror should be muted for cross-origin script errors via importScripts.");
++</script>
+diff --git a/third_party/blink/web_tests/http/tests/workers/resources/worker-cross-origin-throw.js b/third_party/blink/web_tests/http/tests/workers/resources/worker-cross-origin-throw.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..181eb7502b1b98df51ea653d6e539d57d6f7322c
+--- /dev/null
++++ b/third_party/blink/web_tests/http/tests/workers/resources/worker-cross-origin-throw.js
+@@ -0,0 +1,3 @@
++function throwFromImportedScript() {
++  throw new Error('Error from imported script');
++}
+diff --git a/third_party/blink/web_tests/http/tests/workers/resources/worker-import-muted.js b/third_party/blink/web_tests/http/tests/workers/resources/worker-import-muted.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..698c6e396686032f81af8351dea91139271642d5
+--- /dev/null
++++ b/third_party/blink/web_tests/http/tests/workers/resources/worker-import-muted.js
+@@ -0,0 +1,8 @@
++// This is a same-origin script that will be used as the Worker's main script.
++// It imports a cross-origin script and triggers an error during execution.
++// We use localhost:8000 which is cross-origin to the test's default
++// 127.0.0.1:8000.
++const CROSS_ORIGIN_URL =
++    'http://localhost:8000/workers/resources/worker-cross-origin-throw.js';
++importScripts(CROSS_ORIGIN_URL);
++throwFromImportedScript();

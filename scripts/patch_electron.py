@@ -282,10 +282,17 @@ def cmd_prune_dist(
 
     if out_zip:
         out_zip.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for item in sorted(dist_dir.rglob("*")):
-                if item.is_file():
-                    zf.write(item, item.relative_to(dist_dir).as_posix())
+        if out_zip.exists():
+            out_zip.unlink()
+        zip_bin = shutil.which("zip") if os.name != "nt" else None
+        if zip_bin:
+            # Use native `zip -ryq` on Linux/macOS to preserve framework symlinks & executable bits
+            subprocess.run([zip_bin, "-ryq", str(out_zip), "."], cwd=dist_dir, check=True)
+        else:
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                for item in sorted(dist_dir.rglob("*")):
+                    if item.is_file():
+                        zf.write(item, item.relative_to(dist_dir).as_posix())
         digest = sha256_file(out_zip)
         shasum_file = out_zip.parent / "SHASUMS256.txt"
         existing_lines: dict[str, str] = {}
