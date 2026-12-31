@@ -1,0 +1,33 @@
+{
+  "name": "obox-electron",
+  "version": "1.0.0",
+  "electronVersion": "45.8.3",
+  "architecture": "direct-electron-source-with-rust-simd-asm",
+  "repository": "https://github.com/obox-org/obox-electron",
+  "mirrorBaseUrl": "https://github.com/obox-org/obox-electron/releases/download/",
+  "releaseTag": "v1.0.0",
+  "optimizations": {
+    "directSourceModifications": [
+      "lib/common/obox-rust-bridge.ts",
+      "lib/node/asar-fs-wrapper.ts",
+      "lib/browser/parse-features-string.ts",
+      "lib/browser/init.ts",
+      "shell/common/asar/asar_util.cc",
+      "shell/browser/feature_list.cc",
+      "shell/app/electron_main_delegate.cc",
+      "shell/renderer/electron_renderer_client.cc",
+      "build/args/obox_common.gn",
+      "build/args/release.gn"
+    ],
+    "rustNativeCore": "obox-rust",
+    "simdTiers": ["avx2", "sse4.2", "sse2", "neon", "scalar-swar"],
+    "inlineAssembly": ["x86_64-avx2", "x86_64-sse2", "aarch64-neon"],
+    "branchPrediction": true,
+    "runtimeSwitches": [
+      "OBOX_RUST_ACCEL",
+      "OBOX_SIMD_MODE",
+      "OBOX_ASM_ACCEL"
+    ]
+  },
+  "keptLocales": ["en-US", "zh-CN", "zh-TW", "ja"]
+}

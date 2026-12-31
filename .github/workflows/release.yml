@@ -1,0 +1,210 @@
+name: Build & Release obox-electron (Multi-Platform)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Build mode: prebuilt (fast 6-platform native Rust+SIMD/ASM + Electron v45.8.3) or source (full Chromium/Electron C++ compile from repo root on large runners)'
+        required: false
+        default: 'prebuilt'
+        type: choice
+        options:
+          - prebuilt
+          - source
+      platforms:
+        description: 'Target platforms'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - win
+          - linux
+          - mac
+      release_tag:
+        description: 'Release tag override (optional, defaults to git tag or v1.0.0)'
+        required: false
+        default: ''
+        type: string
+      linux_x64_runner:
+        description: 'Runner label for Linux x64'
+        required: false
+        default: 'ubuntu-latest'
+        type: string
+      linux_arm64_runner:
+        description: 'Runner label for Linux arm64'
+        required: false
+        default: 'ubuntu-24.04-arm'
+        type: string
+      windows_runner:
+        description: 'Runner label for Windows'
+        required: false
+        default: 'windows-latest'
+        type: string
+      macos_runner:
+        description: 'Runner label for macOS'
+        required: false
+        default: 'macos-15'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: obox-electron-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight & Compute 6-Platform Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      build_mode: ${{ steps.meta.outputs.build_mode }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      electron_version: ${{ steps.meta.outputs.electron_version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify repository & build matrix
+        id: meta
+        env:
+          INPUT_MODE: ${{ inputs.build_mode }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          LINUX_X64_RUNNER: ${{ inputs.linux_x64_runner }}
+          LINUX_ARM64_RUNNER: ${{ inputs.linux_arm64_runner }}
+          WINDOWS_RUNNER: ${{ inputs.windows_runner }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
+        run: |
+          python3 obox-scripts/verify_repo.py
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          cfg = json.loads(pathlib.Path("obox-electron.json").read_text(encoding="utf-8"))
+          mode = os.environ.get("INPUT_MODE") or "prebuilt"
+          plat_filter = os.environ.get("INPUT_PLATFORMS") or "all"
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          tag = os.environ.get("INPUT_TAG") or (ref_name if ref_name.startswith("v") else f"v{cfg['version']}")
+
+          all_targets = [
+              {"label": "Windows x64", "platform": "win32", "group": "win", "arch": "x64",
+               "rust_target": "x86_64-pc-windows-msvc", "runner": os.environ.get("WINDOWS_RUNNER") or "windows-latest", "run_tests": True},
+              {"label": "Windows arm64", "platform": "win32", "group": "win", "arch": "arm64",
+               "rust_target": "aarch64-pc-windows-msvc", "runner": os.environ.get("WINDOWS_RUNNER") or "windows-latest", "run_tests": False},
+              {"label": "Linux x64", "platform": "linux", "group": "linux", "arch": "x64",
+               "rust_target": "x86_64-unknown-linux-gnu", "runner": os.environ.get("LINUX_X64_RUNNER") or "ubuntu-latest", "run_tests": True},
+              {"label": "Linux arm64", "platform": "linux", "group": "linux", "arch": "arm64",
+               "rust_target": "aarch64-unknown-linux-gnu", "runner": os.environ.get("LINUX_ARM64_RUNNER") or "ubuntu-24.04-arm", "run_tests": True},
+              {"label": "macOS arm64", "platform": "darwin", "group": "mac", "arch": "arm64",
+               "rust_target": "aarch64-apple-darwin", "runner": os.environ.get("MACOS_RUNNER") or "macos-15", "run_tests": True},
+              {"label": "macOS x64", "platform": "darwin", "group": "mac", "arch": "x64",
+               "rust_target": "x86_64-apple-darwin", "runner": os.environ.get("MACOS_RUNNER") or "macos-15", "run_tests": False},
+          ]
+          filtered = [t for t in all_targets if plat_filter == "all" or t["group"] == plat_filter]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"build_mode={mode}\n")
+              out.write(f"release_tag={tag}\n")
+              out.write(f"electron_version={cfg['electronVersion']}\n")
+              out.write(f"matrix={json.dumps({'include': filtered})}\n")
+          PY
+
+  build:
+    name: Build ${{ matrix.label }} (${{ needs.preflight.outputs.build_mode }})
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.preflight.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: obox-rust
+
+      - name: Setup depot_tools (source mode only)
+        if: needs.preflight.outputs.build_mode == 'source'
+        shell: bash
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+          if [ "${{ matrix.platform }}" = "win32" ]; then
+            echo "DEPOT_TOOLS_WIN_TOOLCHAIN=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build obox-electron (${{ matrix.platform }}-${{ matrix.arch }})
+        shell: bash
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.run_tests }}" = "true" ]; then
+            EXTRA_FLAGS="--run-rust-tests"
+          fi
+          python3 obox-scripts/build_electron.py \
+            --mode "${{ needs.preflight.outputs.build_mode }}" \
+            --platform "${{ matrix.platform }}" \
+            --arch "${{ matrix.arch }}" \
+            --workspace "$RUNNER_TEMP/obox-electron-ws" \
+            --output-dir dist \
+            $EXTRA_FLAGS
+          ls -lh dist/
+
+      - name: Upload built platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: obox-electron-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist/electron-v*.zip
+            dist/obox_electron_fast.*.node
+            dist/SHASUMS256-*.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release (${{ needs.preflight.outputs.release_tag }})
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download all 6 platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate unified SHASUMS256.txt
+        run: |
+          python3 obox-scripts/merge_shasums.py --dir release-dist
+          ls -lh release-dist/
+          cat release-dist/SHASUMS256.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.release_tag }}
+          name: obox-electron ${{ needs.preflight.outputs.release_tag }} (Electron v${{ needs.preflight.outputs.electron_version }} + Rust SIMD/ASM)
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-dist/electron-v*.zip
+            release-dist/obox_electron_fast.*.node
+            release-dist/SHASUMS256.txt

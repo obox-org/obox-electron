@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Verifies direct-source Electron modifications, GN profiles, Rust SIMD/ASM crate, and Python scripts."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import py_compile
+import sys
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        print(f"[FAIL] {msg}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"[OK]   {msg}")
+
+
+def main() -> int:
+    cfg = json.loads((REPO_ROOT / "obox-electron.json").read_text(encoding="utf-8"))
+    check(cfg["version"] == "1.0.0", f"obox-electron version == {cfg['version']}")
+    check(cfg["electronVersion"] == "45.8.3", f"base Electron version == {cfg['electronVersion']}")
+
+    # Ensure repo root IS Electron source directly (no wrapper `electron/` dir or custom `patches/electron/`)
+    check((REPO_ROOT / "BUILD.gn").is_file(), "Electron BUILD.gn present at repo root")
+    check((REPO_ROOT / "DEPS").is_file(), "Electron DEPS present at repo root")
+    check(not (REPO_ROOT / "electron").exists(), "No wrapper electron/ directory (direct source tree)")
+    check(not (REPO_ROOT / "patches" / "electron").exists(), "No patches/electron/ patch package directory")
+
+    # Verify direct JS-to-Rust replacements in Electron `lib/`
+    check((REPO_ROOT / "lib" / "common" / "obox-rust-bridge.ts").is_file(), "lib/common/obox-rust-bridge.ts exists")
+    asar_ts = (REPO_ROOT / "lib" / "node" / "asar-fs-wrapper.ts").read_text(encoding="utf-8")
+    check("splitAsarPathFast" in asar_ts, "lib/node/asar-fs-wrapper.ts wired to Rust SIMD splitAsarPathFast")
+    pfs_ts = (REPO_ROOT / "lib" / "browser" / "parse-features-string.ts").read_text(encoding="utf-8")
+    check("parseFeaturesStringFast" in pfs_ts, "lib/browser/parse-features-string.ts wired to Rust parseFeaturesStringFast")
+    binit_ts = (REPO_ROOT / "lib" / "browser" / "init.ts").read_text(encoding="utf-8")
+    check("obox-rust-bridge" in binit_ts, "lib/browser/init.ts bootstraps obox-rust-bridge")
+    fn_gni = (REPO_ROOT / "filenames.auto.gni").read_text(encoding="utf-8")
+    check('"lib/common/obox-rust-bridge.ts"' in fn_gni, "filenames.auto.gni registers lib/common/obox-rust-bridge.ts")
+
+    # Verify direct C++ & GN source optimizations
+    asar_cc = (REPO_ROOT / "shell" / "common" / "asar" / "asar_util.cc").read_text(encoding="utf-8")
+    check("absl::flat_hash_map<base::FilePath::StringType, bool>" in asar_cc and "[[likely]]" in asar_cc,
+          "shell/common/asar/asar_util.cc uses SwissTable flat_hash_map + C++20 branch prediction")
+    fl_cc = (REPO_ROOT / "shell" / "browser" / "feature_list.cc").read_text(encoding="utf-8")
+    check("SkiaGraphite" in fl_cc and "V8VmFuture" in fl_cc, "shell/browser/feature_list.cc optimized")
+    emd_cc = (REPO_ROOT / "shell" / "app" / "electron_main_delegate.cc").read_text(encoding="utf-8")
+    check("enable-zero-copy" in emd_cc and "enable-aggressive-domstorage-flushing" in emd_cc,
+          "shell/app/electron_main_delegate.cc optimized")
+    rc_cc = (REPO_ROOT / "shell" / "renderer" / "electron_renderer_client.cc").read_text(encoding="utf-8")
+    check("--concurrent-sparkplug" in rc_cc, "shell/renderer/electron_renderer_client.cc optimized")
+    gn_rel = (REPO_ROOT / "build" / "args" / "release.gn").read_text(encoding="utf-8")
+    check('import("//electron/build/args/obox_common.gn")' in gn_rel, "build/args/release.gn imports obox_common.gn")
+    gn_obox = (REPO_ROOT / "build" / "args" / "obox_common.gn").read_text(encoding="utf-8")
+    check("enable_rust = true" in gn_obox and "skia_enable_graphite = true" in gn_obox, "build/args/obox_common.gn valid")
+
+    # Verify Rust SIMD/ASM/branch-prediction crate files
+    for rel in ["Cargo.toml", "build.rs", "src/lib.rs", "src/cpu.rs", "src/simd_scan.rs",
+                "src/electron_js_replace.rs", "src/html_fast.rs", "src/static_guard.rs", "src/mem_trim.rs"]:
+        check((REPO_ROOT / "obox-rust" / rel).is_file(), f"obox-rust/{rel} exists")
+
+    # Compile-check all Python scripts
+    for py in sorted((REPO_ROOT / "obox-scripts").glob("*.py")):
+        py_compile.compile(str(py), doraise=True)
+        print(f"[OK]   py_compile {py.name}")
+
+    print("\nALL DIRECT-SOURCE & RUST SIMD/ASM CHECKS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

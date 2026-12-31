@@ -1,0 +1,89 @@
+name: CI — Verify Direct Electron Source & Rust SIMD/ASM Core
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: obox-electron-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-source:
+    name: Verify Direct-Source Modifications & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run repository integrity & source verification
+        run: python3 obox-scripts/verify_repo.py
+
+  rust-simd-asm-matrix:
+    name: Build & Test Rust SIMD/ASM (${{ matrix.label }})
+    needs: verify-source
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 (AVX2/SSE2/ASM)
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            run_tests: true
+            lib_name: obox_electron_fast.dll
+          - label: Windows arm64 (NEON/ASM cross)
+            target: aarch64-pc-windows-msvc
+            runner: windows-latest
+            run_tests: false
+            lib_name: obox_electron_fast.dll
+          - label: Linux x64 (AVX2/SSE2/ASM)
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            run_tests: true
+            lib_name: libobox_electron_fast.so
+          - label: Linux arm64 (NEON/ASM)
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            run_tests: true
+            lib_name: libobox_electron_fast.so
+          - label: macOS arm64 (NEON/ASM)
+            target: aarch64-apple-darwin
+            runner: macos-15
+            run_tests: true
+            lib_name: libobox_electron_fast.dylib
+          - label: macOS x64 (AVX2/SSE2/ASM cross)
+            target: x86_64-apple-darwin
+            runner: macos-15
+            run_tests: false
+            lib_name: libobox_electron_fast.dylib
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: obox-rust
+
+      - name: Build obox-electron-fast (default simd + inline-asm)
+        working-directory: obox-rust
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Verify scalar-only feature switch compiles (--no-default-features)
+        working-directory: obox-rust
+        run: cargo check --no-default-features --target ${{ matrix.target }}
+
+      - name: Run full SIMD/ASM parity & benchmark test suite
+        if: matrix.run_tests
+        working-directory: obox-rust
+        run: cargo test --release --target ${{ matrix.target }} -- --nocapture
+
+      - name: Verify compiled native library output
+        shell: bash
+        run: ls -lh obox-rust/target/${{ matrix.target }}/release/${{ matrix.lib_name }}
