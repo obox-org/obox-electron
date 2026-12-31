@@ -1,0 +1,19 @@
+[package]
+name = "obox-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust + 4x-unrolled AVX2/SSE2/NEON + Inline ASM + Branch-Predicted C-ABI core linked directly into Electron C++ shell/"
+
+[lib]
+name = "obox_core"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["simd", "inline-asm"]
+simd = []
+inline-asm = []
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -381,3 +381,82 @@ pub fn minify_json_fast(input: &str) -> String {
 pub fn fast_ipc_channel_hash(channel: &str) -> String {
     format!("{:016x}", fast_hash64(channel.as_bytes()))
 }
+
+/// Zero-copy `&[u8]` JSON minifier returning raw UTF-8 bytes directly (avoids V8 UTF-16 transcoding).
+pub fn minify_json_bytes(bytes: &[u8]) -> Vec<u8> {
+    let len = bytes.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if unlikely(b == b'"') {
+            let str_start = i;
+            i += 1;
+            while i < len {
+                match find_any2(&bytes[i..], b'"', b'\\') {
+                    Some(rel) => {
+                        let hit = i + rel;
+                        if unlikely(bytes[hit] == b'\\') {
+                            i = (hit + 2).min(len);
+                        } else {
+                            i = hit + 1;
+                            break;
+                        }
+                    }
+                    None => {
+                        i = len;
+                        break;
+                    }
+                }
+            }
+            out.extend_from_slice(&bytes[str_start..i]);
+        } else if b == b' ' || b == b'\n' || b == b'\r' || b == b'\t' {
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Zero-allocation ASAR archive boundary offset detector on raw path bytes.
+/// Returns `-1` if no valid `.asar` archive boundary exists, otherwise returns
+/// the byte length of the archive prefix (matching Electron's C++ `FindArchivePrefixLength`).
+#[inline]
+pub fn find_asar_prefix_offset_bytes(bytes: &[u8], is_windows: bool) -> i32 {
+    let first_dot = match find_asar_extension_ci(bytes, 0) {
+        Some(pos) => pos,
+        None => return -1,
+    };
+    let mut best_end: i32 = -1;
+    let mut cursor = first_dot;
+    while let Some(dot) = find_asar_extension_ci(bytes, cursor) {
+        let after = dot + 5;
+        let valid_boundary = after == bytes.len() || is_sep(bytes[after], is_windows);
+        let has_stem = dot > 0 && !is_sep(bytes[dot - 1], is_windows);
+        if likely(valid_boundary && has_stem) {
+            best_end = after as i32;
+        }
+        cursor = dot + 1;
+    }
+    best_end
+}
+
+/// Batch SIMD/ASM ASAR archive boundary scanner over `\n`-delimited path buffers.
+/// Amortizes the N-API call boundary across hundreds/thousands of paths.
+pub fn find_asar_offsets_batch_bytes(joined: &[u8], is_windows: bool) -> Vec<i32> {
+    let mut results = Vec::new();
+    let len = joined.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let end = match find_byte(&joined[pos..], b'\n') {
+            Some(rel) => pos + rel,
+            None => len,
+        };
+        results.push(find_asar_prefix_offset_bytes(&joined[pos..end], is_windows));
+        pos = end + 1;
+    }
+    results
+}

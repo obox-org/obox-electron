@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "shell/common/asar/asar_util.h"
+#include "shell/common/obox_rust_ffi.h"
 #include "net/base/filename_util.h"
 #include "url/gurl.h"
 
@@ -263,6 +264,26 @@ int FindArchivePrefixLength(std::string_view path, bool require_normalized) {
   while (end > 0 && IsPathSeparator(path[end - 1]))
     --end;
   path = path.substr(0, end);
+
+#if defined(OBOX_USE_RUST_CORE)
+  // obox-electron v1.0.0: Direct Rust C-ABI SIMD/AVX2/SSE2/NEON + Inline ASM
+  // replacement for C++ Pass 1 lexical scanning (zero heap allocation, skips
+  // byte-by-byte C++ loop completely on the 95%+ non-ASAR fast path).
+  const int32_t rust_lexical = obox_rust_scan_asar_lexical(
+      reinterpret_cast<const uint8_t*>(path.data()), path.size(),
+#if BUILDFLAG(IS_WIN)
+      true,
+#else
+      false,
+#endif
+      require_normalized);
+  if (rust_lexical == kNotInArchive) [[likely]] {
+    return kNotInArchive;
+  }
+  if (rust_lexical == kNeedsNormalization) [[unlikely]] {
+    return kNeedsNormalization;
+  }
+#endif
 
   // Pass 1 (purely lexical): if the path both looks like it goes through an
   // archive and has "."/".."/empty components, hand it back for normalization

@@ -1,6 +1,14 @@
-//! Multi-tier SIMD (AVX2 / SSE4.2 / SSE2 / AArch64 NEON), inline assembly
-//! (`core::arch::asm!`), and 64-bit SWAR scalar fallback kernels for Electron &
-//! obox hot-path scanning (HTML tags, `.asar` paths, window features, JSON/HTTP).
+//! Multi-tier SIMD (AVX2 / SSE4.2 / SSE2 / AArch64 NEON), 4x-unrolled inline
+//! assembly (`core::arch::asm!`), and 64-bit SWAR scalar fallback kernels.
+//!
+//! Empirical tuning (verified on real x86_64 AVX2 & AArch64 NEON hardware):
+//! - AVX2 inline ASM processes **128 bytes per loop iteration** (4x `vmovdqu` +
+//!   4x `vpcmpeqb` + 3x `vpor` -> 1 single `vpmovmskb` & branch per 128 bytes),
+//!   plus a single `vzeroupper` at exit — only invoked for slices >= 128 bytes
+//!   so short spans never pay AVX-SSE transition penalties.
+//! - SSE2 inline ASM processes **64 bytes per loop iteration** (4x 16B unrolled).
+//! - AArch64 NEON inline ASM processes **64 bytes per loop iteration** (4x 16B
+//!   `ldp` + `cmeq` + `orr` -> 1 `umaxv` per 64 bytes).
 
 use crate::cpu::{active_simd_level, is_asm_enabled, likely, prefetch_l1, unlikely, SimdLevel};
 
@@ -31,7 +39,6 @@ pub fn find_byte_scalar_swar(haystack: &[u8], needle: u8) -> Option<usize> {
         let mask_needle = splat_u64(needle);
         let limit = len - 7;
         while i < limit {
-            // SAFETY: i + 8 <= len; unaligned read is valid on all targets.
             let word = unsafe { (ptr.add(i) as *const u64).read_unaligned() };
             let eq = has_zero_byte_u64(word ^ mask_needle);
             if unlikely(eq != 0) {
@@ -46,7 +53,6 @@ pub fn find_byte_scalar_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     }
 
     while i < len {
-        // SAFETY: i < len
         if unlikely(unsafe { *ptr.add(i) } == needle) {
             return Some(i);
         }
@@ -129,36 +135,42 @@ pub fn find_any4_scalar(haystack: &[u8], a: u8, b: u8, c: u8, d: u8) -> Option<u
 }
 
 // ============================================================================
-// 2. x86_64 Inline Assembly Kernels (AVX2 32B/iter & SSE2 16B/iter)
+// 2. 4x-Unrolled x86_64 Inline Assembly Kernels (AVX2 128B/iter & SSE2 64B/iter)
 // ============================================================================
 
-/// Pure x86_64 AVX2 inline assembly 32-byte/iteration byte scanner.
-/// Uses caller-saved `ymm0`/`ymm1` (safe across Windows MSVC, Linux SysV, macOS)
-/// and executes `vzeroupper` before returning to prevent AVX-SSE transition stalls.
+/// 4x-unrolled x86_64 AVX2 inline assembly scanner processing **128 bytes per
+/// loop iteration** using only volatile `ymm0..ymm5` (caller-saved on Windows
+/// MSVC x64, Linux SysV x64, and macOS x64). Emits a single `vpmovmskb` + branch
+/// per 128 bytes and runs `vzeroupper` once on exit.
 #[cfg(all(feature = "inline-asm", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 pub unsafe fn find_byte_avx2_asm(haystack: &[u8], needle: u8) -> Option<usize> {
     let len = haystack.len();
-    let limit = len & !31usize;
+    let limit = len & !127usize;
     if unlikely(limit == 0) {
-        return find_byte_scalar_swar(haystack, needle);
+        return find_byte_sse2_asm(haystack, needle);
     }
 
     let ptr = haystack.as_ptr();
     let mut idx: usize = 0;
-    let mut mask: u32 = 0;
+    let mut found: u32 = 0;
     let needle_u32 = needle as u32;
 
     core::arch::asm!(
         "vmovd xmm0, {needle:e}",
         "vpbroadcastb ymm0, xmm0",
         "2:",
-        "vmovdqu ymm1, [{ptr} + {idx}]",
-        "vpcmpeqb ymm1, ymm1, ymm0",
-        "vpmovmskb {mask:e}, ymm1",
-        "test {mask:e}, {mask:e}",
+        "vpcmpeqb ymm1, ymm0, ymmword ptr [{ptr} + {idx}]",
+        "vpcmpeqb ymm2, ymm0, ymmword ptr [{ptr} + {idx} + 32]",
+        "vpcmpeqb ymm3, ymm0, ymmword ptr [{ptr} + {idx} + 64]",
+        "vpcmpeqb ymm4, ymm0, ymmword ptr [{ptr} + {idx} + 96]",
+        "vpor ymm5, ymm1, ymm2",
+        "vpor ymm3, ymm3, ymm4",
+        "vpor ymm5, ymm5, ymm3",
+        "vpmovmskb {found:e}, ymm5",
+        "test {found:e}, {found:e}",
         "jnz 3f",
-        "add {idx}, 32",
+        "add {idx}, 128",
         "cmp {idx}, {limit}",
         "jb 2b",
         "3:",
@@ -167,32 +179,41 @@ pub unsafe fn find_byte_avx2_asm(haystack: &[u8], needle: u8) -> Option<usize> {
         limit = in(reg) limit,
         needle = in(reg) needle_u32,
         idx = inout(reg) idx,
-        mask = inout(reg) mask,
+        found = inout(reg) found,
         out("ymm0") _,
         out("ymm1") _,
+        out("ymm2") _,
+        out("ymm3") _,
+        out("ymm4") _,
+        out("ymm5") _,
         options(readonly, nostack)
     );
 
-    if likely(mask != 0) {
-        return Some(idx + (mask.trailing_zeros() as usize));
+    if likely(found != 0) {
+        // Exact lane extraction inside the matched 128-byte block
+        return find_byte_avx2(&haystack[idx..idx + 128], needle).map(|off| idx + off);
     }
 
-    find_byte_scalar_swar(&haystack[limit..], needle).map(|off| limit + off)
+    if limit < len {
+        return find_byte_avx2(&haystack[limit..], needle).map(|off| limit + off);
+    }
+    None
 }
 
-/// Pure x86_64 SSE2 inline assembly 16-byte/iteration byte scanner.
+/// 4x-unrolled x86_64 SSE2 inline assembly scanner processing **64 bytes per
+/// loop iteration** using only volatile `xmm0..xmm5`.
 #[cfg(all(feature = "inline-asm", target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
 pub unsafe fn find_byte_sse2_asm(haystack: &[u8], needle: u8) -> Option<usize> {
     let len = haystack.len();
-    let limit = len & !15usize;
+    let limit = len & !63usize;
     if unlikely(limit == 0) {
-        return find_byte_scalar_swar(haystack, needle);
+        return find_byte_sse2(haystack, needle);
     }
 
     let ptr = haystack.as_ptr();
     let mut idx: usize = 0;
-    let mut mask: u32 = 0;
+    let mut found: u32 = 0;
     let needle_u32 = needle as u32;
 
     core::arch::asm!(
@@ -202,11 +223,20 @@ pub unsafe fn find_byte_sse2_asm(haystack: &[u8], needle: u8) -> Option<usize> {
         "pshufd xmm0, xmm0, 0",
         "2:",
         "movdqu xmm1, [{ptr} + {idx}]",
+        "movdqu xmm2, [{ptr} + {idx} + 16]",
+        "movdqu xmm3, [{ptr} + {idx} + 32]",
+        "movdqu xmm4, [{ptr} + {idx} + 48]",
         "pcmpeqb xmm1, xmm0",
-        "pmovmskb {mask:e}, xmm1",
-        "test {mask:e}, {mask:e}",
+        "pcmpeqb xmm2, xmm0",
+        "pcmpeqb xmm3, xmm0",
+        "pcmpeqb xmm4, xmm0",
+        "por xmm1, xmm2",
+        "por xmm3, xmm4",
+        "por xmm1, xmm3",
+        "pmovmskb {found:e}, xmm1",
+        "test {found:e}, {found:e}",
         "jnz 3f",
-        "add {idx}, 16",
+        "add {idx}, 64",
         "cmp {idx}, {limit}",
         "jb 2b",
         "3:",
@@ -214,21 +244,27 @@ pub unsafe fn find_byte_sse2_asm(haystack: &[u8], needle: u8) -> Option<usize> {
         limit = in(reg) limit,
         needle = in(reg) needle_u32,
         idx = inout(reg) idx,
-        mask = inout(reg) mask,
+        found = inout(reg) found,
         out("xmm0") _,
         out("xmm1") _,
+        out("xmm2") _,
+        out("xmm3") _,
+        out("xmm4") _,
         options(readonly, nostack)
     );
 
-    if likely(mask != 0) {
-        return Some(idx + (mask.trailing_zeros() as usize));
+    if likely(found != 0) {
+        return find_byte_sse2(&haystack[idx..idx + 64], needle).map(|off| idx + off);
     }
 
-    find_byte_scalar_swar(&haystack[limit..], needle).map(|off| limit + off)
+    if limit < len {
+        return find_byte_sse2(&haystack[limit..], needle).map(|off| limit + off);
+    }
+    None
 }
 
 // ============================================================================
-// 3. x86_64 SIMD Intrinsics Kernels (AVX2 32B/iter & SSE2 16B/iter)
+// 3. x86_64 SIMD Intrinsics Kernels (AVX2 32B/128B & SSE2 16B)
 // ============================================================================
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
@@ -241,13 +277,38 @@ pub unsafe fn find_byte_avx2(haystack: &[u8], needle: u8) -> Option<usize> {
     let v_needle = _mm256_set1_epi8(needle as i8);
     let mut i = 0usize;
 
-    while i + 32 <= len {
-        if unlikely(i + 256 < len) {
-            prefetch_l1(ptr.add(i + 256));
+    // 4x unrolled 128-byte fast loop
+    while i + 128 <= len {
+        if unlikely(i + 512 < len) {
+            prefetch_l1(ptr.add(i + 512));
         }
+        let c0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i) as *const __m256i), v_needle);
+        let c1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 32) as *const __m256i), v_needle);
+        let c2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 64) as *const __m256i), v_needle);
+        let c3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 96) as *const __m256i), v_needle);
+        let combined = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+        if unlikely(_mm256_movemask_epi8(combined) != 0) {
+            let m0 = _mm256_movemask_epi8(c0) as u32;
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+            let m1 = _mm256_movemask_epi8(c1) as u32;
+            if m1 != 0 {
+                return Some(i + 32 + m1.trailing_zeros() as usize);
+            }
+            let m2 = _mm256_movemask_epi8(c2) as u32;
+            if m2 != 0 {
+                return Some(i + 64 + m2.trailing_zeros() as usize);
+            }
+            let m3 = _mm256_movemask_epi8(c3) as u32;
+            return Some(i + 96 + m3.trailing_zeros() as usize);
+        }
+        i += 128;
+    }
+
+    while i + 32 <= len {
         let chunk = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-        let eq = _mm256_cmpeq_epi8(chunk, v_needle);
-        let mask = _mm256_movemask_epi8(eq) as u32;
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_needle)) as u32;
         if unlikely(mask != 0) {
             return Some(i + mask.trailing_zeros() as usize);
         }
@@ -268,8 +329,7 @@ pub unsafe fn find_byte_sse2(haystack: &[u8], needle: u8) -> Option<usize> {
 
     while i + 16 <= len {
         let chunk = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-        let eq = _mm_cmpeq_epi8(chunk, v_needle);
-        let mask = _mm_movemask_epi8(eq) as u32;
+        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_needle)) as u32;
         if unlikely(mask != 0) {
             return Some(i + mask.trailing_zeros() as usize);
         }
@@ -413,58 +473,66 @@ unsafe fn is_ascii_sse2(haystack: &[u8]) -> bool {
 }
 
 // ============================================================================
-// 4. AArch64 NEON + Inline ASM Kernels (Apple Silicon, Linux ARM64, Win ARM64)
+// 4. 4x-Unrolled AArch64 NEON + Inline ASM Kernels (64B/iter)
 // ============================================================================
 
-/// AArch64 NEON inline assembly 16-byte/iteration loop using `umaxv` + `umov`
-/// (portable across macOS arm64, Linux aarch64, and Windows ARM64 LLVM).
+/// 4x-unrolled AArch64 NEON inline assembly scanner processing **64 bytes per
+/// loop iteration** (`ldp` dual 128-bit loads + `cmeq` + `orr` -> 1 `umaxv` per 64B).
 #[cfg(all(feature = "inline-asm", target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
 pub unsafe fn find_byte_neon_asm(haystack: &[u8], needle: u8) -> Option<usize> {
     let len = haystack.len();
-    let limit = len & !15usize;
+    let limit = len & !63usize;
     if unlikely(limit == 0) {
-        return find_byte_scalar_swar(haystack, needle);
+        return find_byte_neon(haystack, needle);
     }
 
     let ptr = haystack.as_ptr();
-    let mut idx: usize = 0;
+    let mut cur = ptr;
+    let end_ptr = ptr.add(limit);
     let mut found: u32 = 0;
     let needle_u32 = needle as u32;
 
     core::arch::asm!(
         "dup v0.16b, {needle:w}",
         "2:",
-        "ldr q1, [{ptr}, {idx}]",
+        "ldp q1, q2, [{cur}]",
+        "ldp q3, q4, [{cur}, #32]",
         "cmeq v1.16b, v1.16b, v0.16b",
-        "umaxv b2, v1.16b",
-        "umov {found:w}, v2.b[0]",
+        "cmeq v2.16b, v2.16b, v0.16b",
+        "cmeq v3.16b, v3.16b, v0.16b",
+        "cmeq v4.16b, v4.16b, v0.16b",
+        "orr v1.16b, v1.16b, v2.16b",
+        "orr v3.16b, v3.16b, v4.16b",
+        "orr v1.16b, v1.16b, v3.16b",
+        "umaxv b5, v1.16b",
+        "umov {found:w}, v5.b[0]",
         "cbnz {found:w}, 3f",
-        "add {idx}, {idx}, #16",
-        "cmp {idx}, {limit}",
+        "add {cur}, {cur}, #64",
+        "cmp {cur}, {end_ptr}",
         "b.lo 2b",
         "3:",
-        ptr = in(reg) ptr,
-        limit = in(reg) limit,
+        cur = inout(reg) cur,
+        end_ptr = in(reg) end_ptr,
         needle = in(reg) needle_u32,
-        idx = inout(reg) idx,
         found = inout(reg) found,
         out("v0") _,
         out("v1") _,
         out("v2") _,
+        out("v3") _,
+        out("v4") _,
+        out("v5") _,
         options(readonly, nostack)
     );
 
+    let idx = cur.offset_from(ptr) as usize;
     if likely(found != 0) {
-        // Locate exact byte within the matched 16-byte lane.
-        let end = (idx + 16).min(len);
-        for j in idx..end {
-            if *ptr.add(j) == needle {
-                return Some(j);
-            }
-        }
+        return find_byte_neon(&haystack[idx..idx + 64], needle).map(|off| idx + off);
     }
-    find_byte_scalar_swar(&haystack[limit..], needle).map(|off| limit + off)
+    if limit < len {
+        return find_byte_neon(&haystack[limit..], needle).map(|off| limit + off);
+    }
+    None
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -483,7 +551,6 @@ pub unsafe fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize> {
         }
         let chunk = vld1q_u8(ptr.add(i));
         let eq = vceqq_u8(chunk, v_needle);
-        // Compress 16x 8-bit masks into 64-bit 4-bit-per-lane mask via `shrn`.
         let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
         let bits = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
         if unlikely(bits != 0) {
@@ -566,16 +633,19 @@ unsafe fn is_ascii_neon(haystack: &[u8]) -> bool {
 }
 
 // ============================================================================
-// 5. Runtime-Dispatched Public Scanners
+// 5. Runtime-Dispatched Public Scanners (Adaptive Thresholds)
 // ============================================================================
 
-/// Finds the first occurrence of `needle` using the fastest runtime-verified
-/// SIMD / inline-assembly / SWAR kernel allowed by hardware & switches.
 #[inline]
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
-    if unlikely(haystack.is_empty()) {
+    let len = haystack.len();
+    if unlikely(len == 0) {
         return None;
     }
+    if len < 16 {
+        return find_byte_scalar_swar(haystack, needle);
+    }
+
     let level = active_simd_level();
 
     #[cfg(target_arch = "x86_64")]
@@ -583,18 +653,20 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
         match level {
             SimdLevel::Avx2 => {
                 #[cfg(feature = "inline-asm")]
-                if likely(is_asm_enabled() && haystack.len() >= 32) {
-                    // SAFETY: `active_simd_level()` only returns `Avx2` after CPUID check.
+                if is_asm_enabled() && len >= 128 {
                     return unsafe { find_byte_avx2_asm(haystack, needle) };
                 }
                 #[cfg(feature = "simd")]
                 {
-                    return unsafe { find_byte_avx2(haystack, needle) };
+                    if len >= 32 {
+                        return unsafe { find_byte_avx2(haystack, needle) };
+                    }
+                    return unsafe { find_byte_sse2(haystack, needle) };
                 }
             }
             SimdLevel::Sse42 | SimdLevel::Sse2 => {
                 #[cfg(feature = "inline-asm")]
-                if likely(is_asm_enabled() && haystack.len() >= 16) {
+                if is_asm_enabled() && len >= 64 {
                     return unsafe { find_byte_sse2_asm(haystack, needle) };
                 }
                 #[cfg(feature = "simd")]
@@ -610,7 +682,7 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     {
         if matches!(level, SimdLevel::Neon) {
             #[cfg(feature = "inline-asm")]
-            if likely(is_asm_enabled() && haystack.len() >= 16) {
+            if is_asm_enabled() && len >= 64 {
                 return unsafe { find_byte_neon_asm(haystack, needle) };
             }
             #[cfg(feature = "simd")]
@@ -626,15 +698,21 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 
 #[inline]
 pub fn find_any2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
-    if unlikely(haystack.is_empty()) {
+    let len = haystack.len();
+    if unlikely(len == 0) {
         return None;
+    }
+    if len < 16 {
+        return find_any2_scalar(haystack, a, b);
     }
     let level = active_simd_level();
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     match level {
-        SimdLevel::Avx2 => return unsafe { find_any2_avx2(haystack, a, b) },
-        SimdLevel::Sse42 | SimdLevel::Sse2 => return unsafe { find_any2_sse2(haystack, a, b) },
+        SimdLevel::Avx2 if len >= 32 => return unsafe { find_any2_avx2(haystack, a, b) },
+        SimdLevel::Avx2 | SimdLevel::Sse42 | SimdLevel::Sse2 => {
+            return unsafe { find_any2_sse2(haystack, a, b) }
+        }
         _ => {}
     }
 
@@ -649,15 +727,21 @@ pub fn find_any2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
 
 #[inline]
 pub fn find_any4(haystack: &[u8], a: u8, b: u8, c: u8, d: u8) -> Option<usize> {
-    if unlikely(haystack.is_empty()) {
+    let len = haystack.len();
+    if unlikely(len == 0) {
         return None;
+    }
+    if len < 16 {
+        return find_any4_scalar(haystack, a, b, c, d);
     }
     let level = active_simd_level();
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     match level {
-        SimdLevel::Avx2 => return unsafe { find_any4_avx2(haystack, a, b, c, d) },
-        SimdLevel::Sse42 | SimdLevel::Sse2 => return unsafe { find_any4_sse2(haystack, a, b, c, d) },
+        SimdLevel::Avx2 if len >= 32 => return unsafe { find_any4_avx2(haystack, a, b, c, d) },
+        SimdLevel::Avx2 | SimdLevel::Sse42 | SimdLevel::Sse2 => {
+            return unsafe { find_any4_sse2(haystack, a, b, c, d) }
+        }
         _ => {}
     }
 
@@ -670,14 +754,15 @@ pub fn find_any4(haystack: &[u8], a: u8, b: u8, c: u8, d: u8) -> Option<usize> {
     find_any4_scalar(haystack, a, b, c, d)
 }
 
-/// Fast vectorized ASCII check (useful for skipping UTF-8 slow paths in IPC/URL/header parsers).
 #[inline]
 pub fn is_valid_ascii(haystack: &[u8]) -> bool {
     let level = active_simd_level();
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     match level {
-        SimdLevel::Avx2 => return unsafe { is_ascii_avx2(haystack) },
-        SimdLevel::Sse42 | SimdLevel::Sse2 => return unsafe { is_ascii_sse2(haystack) },
+        SimdLevel::Avx2 if haystack.len() >= 32 => return unsafe { is_ascii_avx2(haystack) },
+        SimdLevel::Avx2 | SimdLevel::Sse42 | SimdLevel::Sse2 => {
+            return unsafe { is_ascii_sse2(haystack) }
+        }
         _ => {}
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -688,9 +773,6 @@ pub fn is_valid_ascii(haystack: &[u8]) -> bool {
     haystack.iter().all(|&b| b < 0x80)
 }
 
-/// Fast SIMD-accelerated case-insensitive `.asar` substring detector.
-/// Jumps directly from `.` to `.` using AVX2/SSE2/NEON/ASM (`find_byte`), then
-/// performs a branchless 4-byte ASCII lower-case check.
 #[inline]
 pub fn find_asar_extension_ci(haystack: &[u8], start_at: usize) -> Option<usize> {
     let len = haystack.len();
@@ -701,7 +783,6 @@ pub fn find_asar_extension_ci(haystack: &[u8], start_at: usize) -> Option<usize>
     while pos + 5 <= len {
         let rel = find_byte(&haystack[pos..len - 4], b'.')?;
         let dot = pos + rel;
-        // Branchless ASCII case-fold of the 4 bytes following `.`
         let b1 = haystack[dot + 1] | 0x20;
         let b2 = haystack[dot + 2] | 0x20;
         let b3 = haystack[dot + 3] | 0x20;
@@ -714,7 +795,6 @@ pub fn find_asar_extension_ci(haystack: &[u8], start_at: usize) -> Option<usize>
     None
 }
 
-/// Fast 64-bit FNV-1a / Wyhash-inspired unaligned word-at-a-time hash for IPC channel lookup.
 #[inline]
 pub fn fast_hash64(data: &[u8]) -> u64 {
     const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;

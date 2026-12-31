@@ -53,12 +53,12 @@ def run(cmd: list[str], cwd: pathlib.Path | None = None, env: dict[str, str] | N
 def build_rust_fast_addon(platform: str, arch: str, out_dir: pathlib.Path, run_tests: bool = False) -> pathlib.Path:
     rust_target, lib_name = RUST_TARGET_MAP[(platform, arch)]
     run(
-        ["cargo", "build", "--release", "--target", rust_target],
+        ["cargo", "build", "--release", "--workspace", "--target", rust_target],
         cwd=RUST_CRATE_DIR,
     )
     if run_tests:
         run(
-            ["cargo", "test", "--release", "--target", rust_target, "--", "--nocapture"],
+            ["cargo", "test", "--release", "--workspace", "--target", rust_target, "--", "--nocapture"],
             cwd=RUST_CRATE_DIR,
         )
     built = RUST_CRATE_DIR / "target" / rust_target / "release" / lib_name

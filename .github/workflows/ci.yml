@@ -1,4 +1,4 @@
-name: CI — Verify Direct Electron Source & Rust SIMD/ASM Core
+name: CI — Verify Direct Electron Source, C++ FFI & Rust SIMD/ASM Benchmarks
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
         run: python3 obox-scripts/verify_repo.py
 
   rust-simd-asm-matrix:
-    name: Build & Test Rust SIMD/ASM (${{ matrix.label }})
+    name: Build, Test & Benchmark (${{ matrix.label }})
     needs: verify-source
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -31,37 +31,60 @@ jobs:
       matrix:
         include:
           - label: Windows x64 (AVX2/SSE2/ASM)
+            platform: win32
+            arch: x64
             target: x86_64-pc-windows-msvc
             runner: windows-latest
             run_tests: true
+            run_cpp_bench: false
             lib_name: obox_electron_fast.dll
           - label: Windows arm64 (NEON/ASM cross)
+            platform: win32
+            arch: arm64
             target: aarch64-pc-windows-msvc
             runner: windows-latest
             run_tests: false
+            run_cpp_bench: false
             lib_name: obox_electron_fast.dll
           - label: Linux x64 (AVX2/SSE2/ASM)
+            platform: linux
+            arch: x64
             target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             run_tests: true
+            run_cpp_bench: true
             lib_name: libobox_electron_fast.so
           - label: Linux arm64 (NEON/ASM)
+            platform: linux
+            arch: arm64
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             run_tests: true
+            run_cpp_bench: true
             lib_name: libobox_electron_fast.so
           - label: macOS arm64 (NEON/ASM)
+            platform: darwin
+            arch: arm64
             target: aarch64-apple-darwin
             runner: macos-15
             run_tests: true
+            run_cpp_bench: true
             lib_name: libobox_electron_fast.dylib
           - label: macOS x64 (AVX2/SSE2/ASM cross)
+            platform: darwin
+            arch: x64
             target: x86_64-apple-darwin
             runner: macos-15
             run_tests: false
+            run_cpp_bench: false
             lib_name: libobox_electron_fast.dylib
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: matrix.run_tests
+        with:
+          node-version: 22
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -71,19 +94,50 @@ jobs:
         with:
           workspaces: obox-rust
 
-      - name: Build obox-electron-fast (default simd + inline-asm)
+      - name: Build obox-core (staticlib) & obox-electron-fast (cdylib)
         working-directory: obox-rust
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --workspace --target ${{ matrix.target }}
 
       - name: Verify scalar-only feature switch compiles (--no-default-features)
         working-directory: obox-rust
-        run: cargo check --no-default-features --target ${{ matrix.target }}
+        run: cargo check --no-default-features --workspace --target ${{ matrix.target }}
 
-      - name: Run full SIMD/ASM parity & benchmark test suite
+      - name: Run Rust SIMD/ASM parity & tier benchmark suite
         if: matrix.run_tests
         working-directory: obox-rust
-        run: cargo test --release --target ${{ matrix.target }} -- --nocapture
+        run: cargo test --release --workspace --target ${{ matrix.target }} -- --nocapture
 
-      - name: Verify compiled native library output
+      - name: Compile & run real C++ (-O3) vs Rust C-ABI (`libobox_core.a`) benchmark
+        if: matrix.run_cpp_bench
         shell: bash
-        run: ls -lh obox-rust/target/${{ matrix.target }}/release/${{ matrix.lib_name }}
+        run: |
+          CXX_BIN="c++"
+          EXTRA_LIBS="-lpthread -ldl -lm"
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            EXTRA_LIBS="-lpthread -lm"
+          fi
+          $CXX_BIN -O3 -std=c++20 obox-scripts/bench_cpp_ffi.cc \
+            obox-rust/target/${{ matrix.target }}/release/libobox_core.a \
+            $EXTRA_LIBS -o "$RUNNER_TEMP/bench_cpp_ffi"
+          "$RUNNER_TEMP/bench_cpp_ffi"
+
+      - name: Run full Node.js JS vs Rust SIMD/ASM & Memory benchmark
+        if: matrix.run_tests
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "obox-rust/target/${{ matrix.target }}/release/${{ matrix.lib_name }}" \
+             "dist/obox_electron_fast.${{ matrix.platform }}-${{ matrix.arch }}.node"
+          node obox-scripts/benchmark.mjs --addon="dist/obox_electron_fast.${{ matrix.platform }}-${{ matrix.arch }}.node" --json="dist/bench-${{ matrix.platform }}-${{ matrix.arch }}.json"
+
+      - name: Upload benchmark JSON & native libs
+        if: matrix.run_tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist/bench-*.json
+            dist/obox_electron_fast.*.node
+            obox-rust/target/${{ matrix.target }}/release/libobox_core.a
+          if-no-files-found: ignore
+          retention-days: 7

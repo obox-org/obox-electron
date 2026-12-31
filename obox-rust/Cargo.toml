@@ -1,26 +1,6 @@
-[package]
-name = "obox-electron-fast"
-version = "1.0.0"
-edition = "2021"
-license = "MIT"
-description = "obox-electron v1.0.0 Rust + SSE2/SSE4.2/AVX2/NEON + Inline ASM + Branch-Predicted runtime engine replacing Electron JS hot paths and reducing memory footprint"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
-
-[features]
-default = ["simd", "inline-asm"]
-simd = []
-inline-asm = []
-
-[dependencies]
-napi = { version = "2.16", default-features = false, features = ["napi8", "serde-json"] }
-napi-derive = "2.16"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
-[build-dependencies]
-napi-build = "2.1"
+[workspace]
+members = ["crates/obox-core", "crates/obox-napi"]
+resolver = "2"
 
 [profile.release]
 opt-level = 3

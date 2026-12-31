@@ -662,6 +662,7 @@ filenames = {
     "shell/common/asar/archive.h",
     "shell/common/asar/asar_util.cc",
     "shell/common/asar/asar_util.h",
+    "shell/common/obox_rust_ffi.h",
     "shell/common/asar/scoped_temporary_file.cc",
     "shell/common/asar/scoped_temporary_file.h",
     "shell/common/callback_util.h",

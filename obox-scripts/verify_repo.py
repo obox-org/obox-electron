@@ -32,9 +32,9 @@ def main() -> int:
     # Verify direct JS-to-Rust replacements in Electron `lib/`
     check((REPO_ROOT / "lib" / "common" / "obox-rust-bridge.ts").is_file(), "lib/common/obox-rust-bridge.ts exists")
     asar_ts = (REPO_ROOT / "lib" / "node" / "asar-fs-wrapper.ts").read_text(encoding="utf-8")
-    check("splitAsarPathFast" in asar_ts, "lib/node/asar-fs-wrapper.ts wired to Rust SIMD splitAsarPathFast")
+    check("hasAsarCandidateFast" in asar_ts, "lib/node/asar-fs-wrapper.ts uses empirically tuned zero-alloc hasAsarCandidateFast")
     pfs_ts = (REPO_ROOT / "lib" / "browser" / "parse-features-string.ts").read_text(encoding="utf-8")
-    check("parseFeaturesStringFast" in pfs_ts, "lib/browser/parse-features-string.ts wired to Rust parseFeaturesStringFast")
+    check("single-pass zero-array parser" in pfs_ts, "lib/browser/parse-features-string.ts uses single-pass zero-array parser")
     binit_ts = (REPO_ROOT / "lib" / "browser" / "init.ts").read_text(encoding="utf-8")
     check("obox-rust-bridge" in binit_ts, "lib/browser/init.ts bootstraps obox-rust-bridge")
     fn_gni = (REPO_ROOT / "filenames.auto.gni").read_text(encoding="utf-8")
@@ -42,6 +42,8 @@ def main() -> int:
 
     # Verify direct C++ & GN source optimizations
     asar_cc = (REPO_ROOT / "shell" / "common" / "asar" / "asar_util.cc").read_text(encoding="utf-8")
+    check((REPO_ROOT / "shell" / "common" / "obox_rust_ffi.h").is_file(), "shell/common/obox_rust_ffi.h C-ABI header exists")
+    check("obox_rust_scan_asar_lexical" in asar_cc, "shell/common/asar/asar_util.cc wired to Rust C-ABI obox_rust_scan_asar_lexical")
     check("absl::flat_hash_map<base::FilePath::StringType, bool>" in asar_cc and "[[likely]]" in asar_cc,
           "shell/common/asar/asar_util.cc uses SwissTable flat_hash_map + C++20 branch prediction")
     fl_cc = (REPO_ROOT / "shell" / "browser" / "feature_list.cc").read_text(encoding="utf-8")
@@ -57,8 +59,10 @@ def main() -> int:
     check("enable_rust = true" in gn_obox and "skia_enable_graphite = true" in gn_obox, "build/args/obox_common.gn valid")
 
     # Verify Rust SIMD/ASM/branch-prediction crate files
-    for rel in ["Cargo.toml", "build.rs", "src/lib.rs", "src/cpu.rs", "src/simd_scan.rs",
-                "src/electron_js_replace.rs", "src/html_fast.rs", "src/static_guard.rs", "src/mem_trim.rs"]:
+    for rel in ["Cargo.toml", "crates/obox-core/Cargo.toml", "crates/obox-core/src/lib.rs", "crates/obox-core/src/ffi_c.rs",
+                "crates/obox-core/src/cpu.rs", "crates/obox-core/src/simd_scan.rs", "crates/obox-core/src/electron_js_replace.rs",
+                "crates/obox-core/src/html_fast.rs", "crates/obox-core/src/static_guard.rs", "crates/obox-core/src/mem_trim.rs",
+                "crates/obox-napi/Cargo.toml", "crates/obox-napi/build.rs", "crates/obox-napi/src/lib.rs"]:
         check((REPO_ROOT / "obox-rust" / rel).is_file(), f"obox-rust/{rel} exists")
 
     # Compile-check all Python scripts
