@@ -1,0 +1,209 @@
+{
+  "generatedAt": "2026-12-31T02:55:46.442Z",
+  "environment": {
+    "nodeVersion": "v22.24.0",
+    "platform": "linux",
+    "arch": "arm64",
+    "cpuModel": "unknown",
+    "cpuCores": 4,
+    "addonPath": "obox_electron_fast.linux-arm64.node"
+  },
+  "cpuCapabilities": {
+    "version": "1.0.0",
+    "arch": "aarch64",
+    "activeSimd": "neon",
+    "maxSimd": "neon",
+    "simdCompiled": true,
+    "inlineAsmCompiled": true,
+    "asmEnabled": true,
+    "rustAccelEnabled": true,
+    "sse2": false,
+    "sse42": false,
+    "avx2": false,
+    "bmi1": false,
+    "popcnt": false,
+    "neon": true
+  },
+  "macOsHardwareProfile": {
+    "isMacos": false,
+    "isAppleSilicon": false,
+    "cacheLineBytes": 64,
+    "pageSizeBytes": 4096,
+    "pCoreCount": 0,
+    "eCoreCount": 0,
+    "recommendedRasterThreads": 4
+  },
+  "benchmarks": {
+    "raw64kSimdScan": [
+      {
+        "tier": "js-byte-loop",
+        "asmEnabled": false,
+        "throughputGbps": 1.58,
+        "elapsedMs": 8.309
+      },
+      {
+        "tier": "scalar-swar",
+        "asmEnabled": false,
+        "throughputGbps": 16.45,
+        "elapsedMs": 15.94
+      },
+      {
+        "tier": "neon",
+        "asmEnabled": false,
+        "throughputGbps": 19.76,
+        "elapsedMs": 13.27
+      },
+      {
+        "tier": "neon",
+        "asmEnabled": true,
+        "throughputGbps": 40.38,
+        "elapsedMs": 6.49
+      }
+    ],
+    "viteHtmlRewrite64k": {
+      "payloadBytes": 65321,
+      "jsRegex": {
+        "iters": 500,
+        "ms": 34.383,
+        "opsPerSec": 14542.1,
+        "nsPerOp": 68765.7,
+        "sink": 32840500
+      },
+      "rustString": {
+        "iters": 500,
+        "ms": 19.341,
+        "opsPerSec": 25851.8,
+        "nsPerOp": 38682,
+        "sink": 32840500,
+        "speedupVsJs": 1.78
+      },
+      "rustZeroCopyBuffer": {
+        "iters": 500,
+        "ms": 16.478,
+        "opsPerSec": 30343.9,
+        "nsPerOp": 32955.6,
+        "sink": 32840500,
+        "speedupVsJs": 2.09
+      }
+    },
+    "jsonMinify66k": {
+      "payloadBytes": 67564,
+      "jsParseStringify": {
+        "iters": 500,
+        "ms": 74.228,
+        "opsPerSec": 6736,
+        "nsPerOp": 148456.6,
+        "sink": 24538000
+      },
+      "rustString": {
+        "iters": 500,
+        "ms": 31.808,
+        "opsPerSec": 15719.4,
+        "nsPerOp": 63615.7,
+        "sink": 24538000,
+        "speedupVsJs": 2.33
+      },
+      "rustZeroCopyBuffer": {
+        "iters": 500,
+        "ms": 28.261,
+        "opsPerSec": 17692.4,
+        "nsPerOp": 56521.4,
+        "sink": 24538000,
+        "speedupVsJs": 2.63
+      }
+    },
+    "electronParseFeatures": {
+      "upstreamSplitMap": {
+        "iters": 100000,
+        "ms": 246.916,
+        "opsPerSec": 404995.6,
+        "nsPerOp": 2469.2,
+        "sink": 100000
+      },
+      "oboxZeroArraySinglePass": {
+        "iters": 100000,
+        "ms": 172.989,
+        "opsPerSec": 578070.5,
+        "nsPerOp": 1729.9,
+        "sink": 100000,
+        "speedupVsUpstream": 1.43
+      }
+    },
+    "electronAsarPathScan": {
+      "singlePathUpstreamRegex": {
+        "iters": 300000,
+        "ms": 14.325,
+        "opsPerSec": 20942501.9,
+        "nsPerOp": 47.7,
+        "sink": 0
+      },
+      "singlePathOboxFastCheck": {
+        "iters": 300000,
+        "ms": 14.672,
+        "opsPerSec": 20446945.7,
+        "nsPerOp": 48.9,
+        "sink": 0,
+        "speedupVsUpstream": 0.98
+      },
+      "batch500JsRegex": {
+        "iters": 500,
+        "ms": 5.827,
+        "opsPerSec": 85802.6,
+        "nsPerOp": 11654.7,
+        "sink": 250000
+      },
+      "batch500RustSimd": {
+        "iters": 500,
+        "ms": 4.411,
+        "opsPerSec": 113356.9,
+        "nsPerOp": 8821.7,
+        "sink": 500,
+        "speedupVsJs": 1.32
+      }
+    },
+    "extensionsDirSignature60": {
+      "nodeFs": {
+        "iters": 500,
+        "ms": 46.953,
+        "opsPerSec": 10649,
+        "nsPerOp": 93905.6,
+        "sink": 959500
+      },
+      "rustFs": {
+        "iters": 500,
+        "ms": 33.593,
+        "opsPerSec": 14884.1,
+        "nsPerOp": 67185.6,
+        "sink": 959500,
+        "speedupVsJs": 1.4
+      }
+    },
+    "asciiValidate64k": {
+      "payloadBytes": 65536,
+      "jsByteLoop": {
+        "iters": 500,
+        "ms": 20.679,
+        "opsPerSec": 24178.9,
+        "nsPerOp": 41358.4,
+        "sink": 500
+      },
+      "rustSimdAsm": {
+        "iters": 500,
+        "ms": 0.613,
+        "opsPerSec": 815318.9,
+        "nsPerOp": 1226.5,
+        "sink": 500,
+        "speedupVsJs": 33.73
+      }
+    },
+    "memoryFootprint": {
+      "workload": "150x 66KB JSON minify iterations",
+      "jsPeakV8HeapDeltaMB": 5.14,
+      "rustZeroCopyPeakV8HeapDeltaMB": 0.07,
+      "rssBeforeTrimMB": 146.22,
+      "rssAfterTrimMB": 143.57,
+      "rssReclaimedMB": 2.65,
+      "trimmedProcesses": 1
+    }
+  }
+}

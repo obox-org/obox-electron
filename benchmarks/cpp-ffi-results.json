@@ -1,0 +1,44 @@
+{
+  "sourceCommit": "6a96034",
+  "ciRunId": 52889878858,
+  "compilerFlags": "c++ -O3 -std=c++20",
+  "staticLibrary": "libobox_core.a (Rust release, LTO=fat, codegen-units=1)",
+  "platforms": {
+    "linux-x64": {
+      "cpuModel": "Intel Xeon Platinum 8573C (4 vCPU)",
+      "activeSimd": "avx2 + 128B/iter 4x-unrolled inline ASM",
+      "asarPass1_5MPaths": {
+        "cppO3Ms": 467.23,
+        "cppO3NsPerPath": 93.4,
+        "rustCAbiMs": 76.14,
+        "rustCAbiNsPerPath": 15.2,
+        "speedup": 6.14
+      },
+      "raw256MBScan": {
+        "cppO3Ms": 6.14,
+        "cppO3Gbps": 43.73,
+        "rustCAbiMs": 3.26,
+        "rustCAbiGbps": 82.35,
+        "speedup": 1.88
+      }
+    },
+    "linux-arm64": {
+      "cpuModel": "AArch64 4 vCPU (ubuntu-24.04-arm)",
+      "activeSimd": "neon + 64B/iter 4x-unrolled inline ASM (ldp + prfm + cmeq + orr + umaxv)",
+      "asarPass1_5MPaths": {
+        "cppO3Ms": 364.93,
+        "cppO3NsPerPath": 73.0,
+        "rustCAbiMs": 56.12,
+        "rustCAbiNsPerPath": 11.2,
+        "speedup": 6.5
+      },
+      "raw256MBScan": {
+        "cppO3Ms": 91.63,
+        "cppO3Gbps": 2.93,
+        "rustCAbiMs": 6.49,
+        "rustCAbiGbps": 41.37,
+        "speedup": 14.12
+      }
+    }
+  }
+}
