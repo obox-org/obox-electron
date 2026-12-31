@@ -1,0 +1,49 @@
+name: Verify Electron Patches & Rust Fast-Path Core
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-patches:
+    name: Verify Upstream Patches & Python Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run repository & upstream patch verification
+        run: python3 scripts/verify_repo.py
+
+  build-rust-core:
+    name: Build & Test Rust Fast-Path (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_label: Linux x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os_label: Windows x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os_label: macOS arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Test & build obox-electron-fast
+        working-directory: rust
+        run: |
+          cargo test --release
+          cargo build --release --target ${{ matrix.target }} -p obox-electron-fast

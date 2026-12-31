@@ -1,0 +1,83 @@
+name: Build & Publish Custom obox-electron (Plan B)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target platform'
+        required: true
+        default: 'linux'
+        type: choice
+        options:
+          - win32
+          - linux
+          - darwin
+      arch:
+        description: 'Target architecture'
+        required: true
+        default: 'x64'
+        type: choice
+        options:
+          - x64
+          - arm64
+      publish_release:
+        description: 'Publish artifact to GitHub Release'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-electron-source:
+    name: Build Custom Electron (${{ inputs.platform || 'linux' }}-${{ inputs.arch || 'x64' }})
+    # NOTE: Full Chromium/Electron source compilation requires >= 120 GB disk & high-RAM runners
+    # (self-hosted or GitHub Larger Runners).
+    runs-on: ${{ (inputs.platform == 'win32' && 'windows-latest') || (inputs.platform == 'darwin' && 'macos-15') || 'ubuntu-latest' }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify patches against upstream Electron
+        run: python3 scripts/verify_repo.py
+
+      - name: Install depot_tools
+        shell: bash
+        run: |
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Build custom obox-electron from source
+        shell: bash
+        run: |
+          PLATFORM="${{ inputs.platform || 'linux' }}"
+          ARCH="${{ inputs.arch || 'x64' }}"
+          python3 scripts/build_electron.py             --workspace "$HOME/electron-src"             --platform "$PLATFORM"             --arch "$ARCH"             --out-dir "$GITHUB_WORKSPACE/release"
+
+      - name: Upload custom Electron dist zip & SHASUMS256
+        uses: actions/upload-artifact@v4
+        with:
+          name: obox-electron-${{ inputs.platform || 'linux' }}-${{ inputs.arch || 'x64' }}
+          path: |
+            release/electron-*.zip
+            release/SHASUMS256.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/electron-*.zip
+            release/SHASUMS256.txt
+          generate_release_notes: true

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obox Engineering <chenzhi.9019@gmail.com>
+Subject: [PATCH] perf(startup): enable zero-copy GPU rasterization and prune background networking in main delegate
+
+Injects obox rendering acceleration (zero-copy, GPU rasterization, 4 raster threads)
+and background subsystem pruning at PreSandboxStartup before renderer/GPU process spawn.
+---
+
+diff --git a/shell/app/electron_main_delegate.cc b/shell/app/electron_main_delegate.cc
+index 0300956..75f72c7 100644
+--- a/shell/app/electron_main_delegate.cc
++++ b/shell/app/electron_main_delegate.cc
+@@ -321,6 +321,28 @@ void ElectronMainDelegate::PreSandboxStartup() {
+     // Allow file:// URIs to read other file:// URIs by default.
+     command_line->AppendSwitch(::switches::kAllowFileAccessFromFiles);
+ 
++    // obox custom Electron startup, parsing & rendering acceleration defaults.
++    // Callers can still opt out by passing explicit command-line overrides.
++    if (!command_line->HasSwitch("enable-zero-copy")) {
++      command_line->AppendSwitch("enable-zero-copy");
++    }
++    if (!command_line->HasSwitch("enable-gpu-rasterization") &&
++        !command_line->HasSwitch("disable-gpu")) {
++      command_line->AppendSwitch("enable-gpu-rasterization");
++    }
++    if (!command_line->HasSwitch("num-raster-threads")) {
++      command_line->AppendSwitchASCII("num-raster-threads", "4");
++    }
++    if (!command_line->HasSwitch("disable-background-networking")) {
++      command_line->AppendSwitch("disable-background-networking");
++    }
++    if (!command_line->HasSwitch("disable-component-update")) {
++      command_line->AppendSwitch("disable-component-update");
++    }
++    if (!command_line->HasSwitch("disable-domain-reliability")) {
++      command_line->AppendSwitch("disable-domain-reliability");
++    }
++
+ #if BUILDFLAG(IS_MAC)
+     // Enable AVFoundation.
+     command_line->AppendSwitch("enable-avfoundation");

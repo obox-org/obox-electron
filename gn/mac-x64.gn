@@ -1,0 +1,4 @@
+import("//electron/build/args/release.gn")
+target_os = "mac"
+target_cpu = "x64"
+angle_enable_metal = true

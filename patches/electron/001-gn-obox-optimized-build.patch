@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obox Engineering <chenzhi.9019@gmail.com>
+Subject: [PATCH] build: import obox_common.gn parsing & rendering acceleration args
+
+Wires obox custom GN optimization profile (ThinLTO, Rust-in-Chromium, V8/Blink
+fast parsing, Skia/ANGLE rendering acceleration, and subsystem pruning) into
+Electron release builds.
+---
+
+diff --git a/build/args/release.gn b/build/args/release.gn
+index 59326de..6c4c39b 100644
+--- a/build/args/release.gn
++++ b/build/args/release.gn
+@@ -1,4 +1,5 @@
+ import("//electron/build/args/all.gn")
++import("//electron/build/args/obox_common.gn")
+ is_component_build = false
+ is_official_build = true
+ 

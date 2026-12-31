@@ -1,0 +1,37 @@
+{
+  "upstreamTag": "v45.8.3",
+  "patches": [
+    {
+      "patch": "patches/electron/001-gn-obox-optimized-build.patch",
+      "repo": "electron",
+      "targetFile": "build/args/release.gn",
+      "category": "build",
+      "description": "Import gn/obox_common.gn into Electron release build arguments",
+      "sha256": "aaf18ea079dc19e77af9b1245627a205d135f80b6b66fa8062a8b7836203fa97"
+    },
+    {
+      "patch": "patches/electron/002-feature-list-parse-render-accel.patch",
+      "repo": "electron",
+      "targetFile": "shell/browser/feature_list.cc",
+      "category": "parse-render",
+      "description": "Enable Blink/V8 parsing acceleration, Skia Graphite/OOP-R rendering, and prune browser bloat",
+      "sha256": "90f60b6225c21fba28fbee174e61f1dbc55b0d0763367e7c8e87ec97933e151a"
+    },
+    {
+      "patch": "patches/electron/003-main-delegate-startup-render.patch",
+      "repo": "electron",
+      "targetFile": "shell/app/electron_main_delegate.cc",
+      "category": "startup-render",
+      "description": "Inject zero-copy GPU rasterization, raster thread pool, and low-overhead defaults at PreSandboxStartup",
+      "sha256": "1d5ab69e2e4dd6b8db6b0cdec8238c2a98d09947c33ffdd65940e2f8968ba4e9"
+    },
+    {
+      "patch": "patches/electron/004-renderer-v8-parse-accel.patch",
+      "repo": "electron",
+      "targetFile": "shell/renderer/electron_renderer_client.cc",
+      "category": "v8-parse",
+      "description": "Enable concurrent V8 Sparkplug/recompilation and automatic cold bytecode flushing in renderers",
+      "sha256": "81dcda9235c7c7216f59608677072cc9ccd1d0cbcd1643a2b4d49fe577774c9b"
+    }
+  ]
+}

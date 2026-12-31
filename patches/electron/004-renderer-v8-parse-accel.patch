@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obox Engineering <chenzhi.9019@gmail.com>
+Subject: [PATCH] perf(v8): enable concurrent Sparkplug/recompilation and automatic cold bytecode flushing
+
+Configures V8 renderer flags in ElectronRendererClient::PostIOThreadCreated to speed up
+JS parsing/compilation on background threads while reclaiming cold bytecode memory.
+---
+
+diff --git a/shell/renderer/electron_renderer_client.cc b/shell/renderer/electron_renderer_client.cc
+index 5275102..e67bd31 100644
+--- a/shell/renderer/electron_renderer_client.cc
++++ b/shell/renderer/electron_renderer_client.cc
+@@ -75,6 +75,13 @@ void ElectronRendererClient::PostIOThreadCreated(
+   // We do this here in order to avoid having to patch the ctor in
+   // content/renderer/render_process_impl.cc.
+   v8::V8::SetFlagsFromString("--no-freeze-flags-after-init");
++  // obox custom V8 parsing & execution acceleration:
++  // - concurrent-sparkplug / concurrent-recompilation: off-thread baseline & Maglev/TurboFan
++  // - lazy-feedback-allocation: lowers initial parse/startup heap footprint
++  // - flush-bytecode / flush-baseline-code: reclaims cold extension scripts automatically
++  v8::V8::SetFlagsFromString(
++      "--concurrent-sparkplug --concurrent-recompilation "
++      "--lazy-feedback-allocation --flush-bytecode --flush-baseline-code");
+ }
+ 
+ void ElectronRendererClient::RenderFrameCreated(

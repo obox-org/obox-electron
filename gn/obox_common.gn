@@ -1,0 +1,56 @@
+# =============================================================================
+# obox-electron — Common Optimized GN Build Arguments
+# Focus: Parsing acceleration, Rendering acceleration, Low RAM, Rust integration
+# =============================================================================
+
+# --- Compiler & Link-Time Optimization ---
+is_debug = false
+dcheck_always_on = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+use_thin_lto = true
+
+# --- Enable Chromium Rust Toolchain (for Rust font/parser/image decoders) ---
+enable_rust = true
+enable_rust_png = true
+enable_rust_json = true
+
+# --- V8 & Blink Parsing / Compilation Acceleration ---
+# Keep Maglev + TurboFan + Sparkplug enabled with pointer compression & compact heap.
+v8_enable_pointer_compression = true
+v8_enable_maglev = true
+v8_enable_sparkplug = true
+v8_enable_lazy_source_positions = true
+v8_enable_lite_mode = false
+v8_enable_webassembly = true
+v8_enable_debugging_features = false
+# Avoid wasted UKM compile-hint cold-start penalty
+produce_v8_compile_hints = false
+
+# --- Rendering & Compositor Acceleration (Skia / ANGLE / Graphite) ---
+skia_use_dawn = true
+skia_enable_graphite = true
+use_aura = true
+enable_vulkan = true
+
+# --- Subsystem Pruning (smaller binary, faster startup, lower working set) ---
+enable_pdf = false
+enable_pdf_viewer = false
+enable_printing = false
+enable_basic_printing = false
+enable_print_preview = false
+enable_extensions = false
+enable_widevine = false
+enable_hangout_services_extension = false
+enable_reporting = false
+enable_nacl = false
+safe_browsing_mode = 0
+enable_supervised_users = false
+enable_spellcheck = false
+enable_speech_service = false
+enable_live_caption = false
+use_official_google_api_keys = false
+google_api_key = ""
+google_default_client_id = ""
+google_default_client_secret = ""
