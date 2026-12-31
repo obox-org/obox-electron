@@ -200,7 +200,7 @@ def main() -> int:
     out_zip = out_dir / f"electron-v{electron_version}-{args.platform}-{args.arch}.zip"
     run([
         sys.executable,
-        str(SCRIPTS_DIR / "patch_electron.py"),
+        str(SCRIPTS_DIR / "package_dist.py"),
         "--input-zip", str(base_zip),
         "--output-zip", str(out_zip),
         "--platform", args.platform,
