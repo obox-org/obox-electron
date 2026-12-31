@@ -180,6 +180,9 @@ def patch_fuses(binary_path: pathlib.Path) -> bool:
     return changed
 
 
+KEPT_MAC_LPROJ = {"en", "en_us", "zh_cn", "zh_tw", "ja"}
+
+
 def prune_locales(dist_dir: pathlib.Path) -> int:
     removed = 0
     for locales_dir in [
@@ -190,6 +193,14 @@ def prune_locales(dist_dir: pathlib.Path) -> int:
         / "Frameworks"
         / "Electron Framework.framework"
         / "Resources",
+        dist_dir
+        / "Electron.app"
+        / "Contents"
+        / "Frameworks"
+        / "Electron Framework.framework"
+        / "Versions"
+        / "A"
+        / "Resources",
     ]:
         if not locales_dir.is_dir():
             continue
@@ -197,6 +208,34 @@ def prune_locales(dist_dir: pathlib.Path) -> int:
             if pak.stem.lower() not in KEPT_LOCALES:
                 pak.unlink()
                 removed += 1
+        for lproj in locales_dir.glob("*.lproj"):
+            if lproj.is_dir() and lproj.stem.lower() not in KEPT_MAC_LPROJ:
+                shutil.rmtree(lproj)
+                removed += 1
+    return removed
+
+
+def prune_non_essential_files(dist_dir: pathlib.Path, platform: str) -> list[str]:
+    """Removes safe non-essential Electron runtime bloat while keeping ANGLE D3D11, SwiftShader, FFmpeg & ICU intact."""
+    removed: list[str] = []
+    candidates: list[pathlib.Path] = [
+        dist_dir / "resources" / "default_app.asar",
+        dist_dir / "Electron.app" / "Contents" / "Resources" / "default_app.asar",
+    ]
+    if platform == "win32":
+        # dxcompiler.dll (24.6 MB unpacked / 9.7 MB compressed) is only dynamically LoadLibrary'd
+        # by Dawn D3D12 WebGPU; ANGLE D3D11 uses d3dcompiler_47.dll and software mode uses vk_swiftshader.dll.
+        if os.environ.get("OBOX_KEEP_WEBGPU_DXC", "0") != "1":
+            candidates.append(dist_dir / "dxcompiler.dll")
+            candidates.append(dist_dir / "dxil.dll")
+        # Windows Error Reporting crash uploader helper (0.41 MB)
+        candidates.append(dist_dir / "electron_wer.dll")
+
+    for target in candidates:
+        if target.is_file():
+            size_mb = target.stat().st_size / (1024 * 1024)
+            target.unlink()
+            removed.append(f"{target.name} ({size_mb:.2f} MB)")
     return removed
 
 
@@ -226,6 +265,9 @@ def package_dist_zip(
         extract_zip(input_zip, stage)
 
         removed_locales = prune_locales(stage)
+        pruned_files = prune_non_essential_files(stage, platform)
+        if pruned_files:
+            print(f"[package_dist] Pruned non-essential runtime files: {', '.join(pruned_files)}")
         patched_bins = []
         for b in find_electron_binaries(stage):
             if patch_fuses(b):
@@ -240,8 +282,7 @@ def package_dist_zip(
         if rust_addon and rust_addon.is_file():
             plat_name = f"obox_electron_fast.{platform}-{arch}.node"
             shutil.copy2(rust_addon, res_dir / plat_name)
-            shutil.copy2(rust_addon, res_dir / "obox_electron_fast.node")
-            bundled_addon_names = [plat_name, "obox_electron_fast.node"]
+            bundled_addon_names = [plat_name]
 
         meta = {
             "name": "obox-electron",
@@ -252,6 +293,7 @@ def package_dist_zip(
             "arch": arch,
             "repository": "https://github.com/obox-org/obox-electron",
             "prunedLocales": removed_locales,
+            "prunedFiles": pruned_files,
             "keptLocales": sorted(KEPT_LOCALES),
             "fuses": DEFAULT_FUSES,
             "patchedBinaries": patched_bins,

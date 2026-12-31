@@ -10,6 +10,8 @@ symbol_level = 0
 blink_symbol_level = 0
 v8_symbol_level = 0
 use_thin_lto = true
+optimize_for_size = true
+strip_absolute_paths_from_debug_symbols = true
 
 # --- Chromium Native Rust Subsystems (faster & safer parsers/decoders) ---
 enable_rust = true
@@ -48,6 +50,14 @@ enable_supervised_users = false
 enable_spellcheck = false
 enable_speech_service = false
 enable_live_caption = false
+enable_webrtc = false
+enable_electron_extensions = false
+enable_remoting = false
+enable_media_remoting = false
+enable_screen_ai_service = false
+# Optional ultra-lean production builds can also set:
+#   enable_devtools_frontend = false   # saves ~9 MB from resources.pak
+#   skia_use_dawn = false              # eliminates dxcompiler.dll (~24.6 MB)
 use_official_google_api_keys = false
 google_api_key = ""
 google_default_client_id = ""
